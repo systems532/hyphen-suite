@@ -48,6 +48,7 @@ function regData_(r, fresh) {
       if (lu && lu <= hit.at) return hit;
     }
   }
+  if (r.kind === 'fms') return fmsBuild_(r, key);
   var ss = SpreadsheetApp.openById(r.sheetId), sh = ss.getSheetByName(r.tab), form = '';
   try { var fu = ss.getFormUrl(), fm = fu && fu.match(/\/forms\/d\/([-\w]+)/); if (fm) form = 'https://docs.google.com/forms/d/' + fm[1] + '/viewform'; } catch (e) {}
   var v = sh.getDataRange().getValues(), d = sh.getDataRange().getDisplayValues();
@@ -91,6 +92,7 @@ function list_(s) { s = String(s || ''); return s.split(s.indexOf('|') >= 0 ? '|
 /** Main register query: filters, search, stats, facets and one page of rows. */
 function regQuery_(me, q) {
   var r = regFor_(me, q.id), data = regData_(r, !!q.fresh && !q.offset), rows = data.rows;
+  if (r.kind === 'fms') return { ok: true, kind: 'fms', reg: { id: r.id, title: r.title, titleField: r.titleField, subtitleField: r.subtitleField, keyFields: list_(r.keyFields), qtyField: r.qtyField, dueField: r.statusField, sheetUrl: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '' }, form: data.form || '', key: data.key, steps: data.steps, orders: data.orders, stats: { total: data.orders.length }, rows: [], at: data.at };
   var tz = TZ, today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd'), now = Date.now();
   var facetNames = list_(r.filters), flagH = Number(r.flagHours || 0);
   var fv = String(r.flagValue || ''), fm = fv.match(/^\s*(<=|>=|<|>)\s*(-?[\d.]+)\s*$/);
@@ -165,4 +167,47 @@ function installWarmTrigger() {
   ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'warmRegisters') ScriptApp.deleteTrigger(t); });
   ScriptApp.newTrigger('warmRegisters').timeBased().everyMinutes(10).create();
   warmRegisters();
+}
+
+/* =====================================================================
+ * FMS tracker: reads a Flow Management System sheet (rows 1-6 = header
+ * block: step codes, What, Who, How, When, column names; data from row 7)
+ * and returns every order with the state of each step.
+ * ===================================================================== */
+function fmsBuild_(r, key) {
+  var ss = SpreadsheetApp.openById(r.sheetId), sh = ss.getSheetByName(r.tab || 'FMS'), form = '';
+  try { var fu = ss.getFormUrl(), fm = fu && fu.match(/\/forms\/d\/([-\w]+)/); if (fm) form = 'https://docs.google.com/forms/d/' + fm[1] + '/viewform'; } catch (e) {}
+  var lc = sh.getLastColumn(), head = sh.getRange(1, 1, 6, lc).getDisplayValues();
+  var what = head[1], who = head[2], how = head[3], when = head[4], h6 = head[5];
+  var clean = function (x) { return String(x || '').replace(/\s+/g, ' ').trim(); };
+  // A step starts where "What" is filled and the column header is "Planned".
+  var starts = [];
+  for (var k = 1; k < lc; k++) if (clean(what[k]) && /^planned$/i.test(clean(h6[k]))) starts.push(k);
+  var first = starts.length ? starts[0] : lc;
+  var steps = [{ name: clean(what[1]) || 'Order received', who: clean(who[1]), how: clean(how[1]), sla: clean(when[1]), trigger: true }];
+  starts.forEach(function (k, si) {
+    var end = si + 1 < starts.length ? starts[si + 1] : lc, st = -1, dl = -1;
+    for (var j = k + 2; j < end; j++) { var h = clean(h6[j]).toLowerCase(); if (st < 0 && (h === 'status' || h === 'yes/no')) st = j; if (dl < 0 && h === 'time delay') dl = j; }
+    var sla = clean(when[k]); if (sla && clean(when[k + 1])) sla += ' ' + clean(when[k + 1]); else if (/^\d+(\.\d+)?$/.test(sla)) sla += ' hrs';
+    steps.push({ name: clean(what[k]), who: clean(who[k]), how: clean(how[k]), sla: sla, p: k, a: k + 1, s: st, d: dl });
+  });
+  var cols = []; for (var c0 = 0; c0 < first; c0++) cols.push(clean(h6[c0]) || ('Column ' + (c0 + 1)));
+  // Only read as many rows as have an order key in column B (FMS tabs often carry formulas far below).
+  var last = sh.getLastRow(), n = 0;
+  if (last >= 7) { var kv = sh.getRange(7, 2, last - 6, 1).getDisplayValues(); for (var i = kv.length - 1; i >= 0; i--) if (String(kv[i][0]).trim()) { n = i + 1; break; } }
+  var vals = n ? sh.getRange(7, 1, n, lc).getValues() : [], disp = n ? sh.getRange(7, 1, n, lc).getDisplayValues() : [];
+  var orders = [];
+  for (var row = 0; row < n; row++) {
+    if (!String(disp[row][1]).trim()) continue;
+    var f = {}; for (var c = 1; c < first; c++) if (String(disp[row][c]).trim()) f[cols[c]] = disp[row][c];
+    var ts = tsOf_(vals[row][0]);
+    var ss2 = steps.slice(1).map(function (st) {
+      return [tsOf_(vals[row][st.p]), tsOf_(vals[row][st.a]), st.s >= 0 ? clean(disp[row][st.s]) : '', st.d >= 0 ? clean(disp[row][st.d]) : ''];
+    });
+    orders.push({ n: row + 7, ts: ts, f: f, s: ss2 });
+  }
+  orders.sort(function (a, b) { return b.ts - a.ts || b.n - a.n; });
+  var out = { kind: 'fms', key: cols[1] || 'Key', steps: steps.map(function (x) { return { name: x.name, who: x.who, how: x.how, sla: x.sla, trigger: !!x.trigger }; }), orders: orders, rows: [], form: form, at: Date.now() };
+  bigPut_(key, out, REG_TTL);
+  return out;
 }
