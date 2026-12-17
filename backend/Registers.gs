@@ -49,6 +49,7 @@ function regData_(r, fresh) {
     }
   }
   if (r.kind === 'fms') return fmsBuild_(r, key);
+  if (r.kind === 'score') return scoreBuild_(r, key);
   var ss = SpreadsheetApp.openById(r.sheetId), sh = ss.getSheetByName(r.tab), form = '';
   try { var fu = ss.getFormUrl(), fm = fu && fu.match(/\/forms\/d\/([-\w]+)/); if (fm) form = 'https://docs.google.com/forms/d/' + fm[1] + '/viewform'; } catch (e) {}
   var v = sh.getDataRange().getValues(), d = sh.getDataRange().getDisplayValues();
@@ -92,6 +93,7 @@ function list_(s) { s = String(s || ''); return s.split(s.indexOf('|') >= 0 ? '|
 /** Main register query: filters, search, stats, facets and one page of rows. */
 function regQuery_(me, q) {
   var r = regFor_(me, q.id), data = regData_(r, !!q.fresh && !q.offset), rows = data.rows;
+  if (r.kind === 'score') return scoreQuery_(me, r, data, q);
   if (r.kind === 'fms') return { ok: true, kind: 'fms', reg: { id: r.id, title: r.title, titleField: r.titleField, subtitleField: r.subtitleField, keyFields: list_(r.keyFields), qtyField: r.qtyField, dueField: r.statusField, sheetUrl: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '' }, form: data.form || '', key: data.key, steps: data.steps, orders: data.orders, stats: { total: data.orders.length }, rows: [], at: data.at };
   var tz = TZ, today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd'), now = Date.now();
   var facetNames = list_(r.filters), flagH = Number(r.flagHours || 0);
@@ -215,4 +217,81 @@ function fmsBuild_(r, key) {
   var out = { kind: 'fms', key: cols[1] || 'Key', steps: steps.map(function (x) { return { name: x.name, who: x.who, how: x.how, sla: x.sla, trigger: !!x.trigger }; }), orders: orders, rows: [], form: form, at: Date.now() };
   bigPut_(key, out, REG_TTL);
   return out;
+}
+
+/* =====================================================================
+ * Production scoreboard: operator-wise target vs actual from the
+ * "Production Entry" tab, with the roster/photos/thresholds kept in the
+ * scoreboard's own sheet (Settings + Operators tabs).
+ * ===================================================================== */
+function scoreOpts_(r) { try { return JSON.parse(r.opts || '{}'); } catch (e) { return {}; } }
+function scoreRoster_(r) {
+  var o = scoreOpts_(r), c = CacheService.getScriptCache(), hit = c.get('roster_' + r.id);
+  if (hit) return JSON.parse(hit);
+  var ss = SpreadsheetApp.openById(o.roster), out = { set: {}, ops: [] };
+  var st = ss.getSheetByName('Settings'); if (st) st.getDataRange().getDisplayValues().slice(1).forEach(function (x) { if (x[0] && !/PIN/i.test(x[0])) out.set[x[0]] = x[1]; });
+  var op = ss.getSheetByName('Operators');
+  if (op) op.getDataRange().getDisplayValues().slice(1).forEach(function (x) {
+    if (!x[0]) return;
+    out.ops.push({ key: String(x[0]), name: String(x[1]).trim(), unit: String(x[2]).trim(), photo: String(x[3]).indexOf('data:image') === 0 ? 1 : 0, alias: String(x[4] || '').split(',').map(function (a) { return a.trim().toLowerCase(); }).filter(String), active: !/^n/i.test(x[5]) });
+  });
+  c.put('roster_' + r.id, JSON.stringify(out), 900);
+  return out;
+}
+function scorePhoto_(r, key) {
+  var c = CacheService.getScriptCache(), ck = 'oph_' + r.id + '_' + key, hit = bigGet_(ck); if (hit) return hit.d;
+  var sh = SpreadsheetApp.openById(scoreOpts_(r).roster).getSheetByName('Operators'), v = sh.getDataRange().getValues(), d = '';
+  for (var i = 1; i < v.length; i++) if (String(v[i][0]) === key) { d = String(v[i][3] || ''); break; }
+  if (d.indexOf('data:image') !== 0) d = '';
+  bigPut_(ck, { d: d }, 21600);
+  return d;
+}
+function scoreBuild_(r, key) {
+  var sh = SpreadsheetApp.openById(r.sheetId).getSheetByName(r.tab || 'Production Entry');
+  var last = sh.getLastRow(), lc = Math.min(sh.getLastColumn(), 26);
+  var top = sh.getRange(1, 1, Math.min(8, last), lc).getDisplayValues(), hr = 0;
+  for (var i = 0; i < top.length; i++) if (String(top[i][0]).trim().toLowerCase() === 'date') { hr = i + 1; break; }
+  if (!hr) throw new Error('Header row with "Date" not found in ' + r.tab);
+  var head = top[hr - 1].map(function (h) { return String(h).replace(/\s+/g, ' ').trim().toLowerCase(); });
+  var col = function () { for (var a = 0; a < arguments.length; a++) { var k = head.indexOf(arguments[a]); if (k >= 0) return k; } return -1; };
+  var C = { d: col('date'), sh: col('shift'), u: col('unit'), fl: col('floor'), m: col('machine'), op: col('operator'), it: col('item / programme', 'item'), t: col('target (mtr)', 'target'), a: col('actual (mtr)', 'actual'), s: col('start'), e: col('end'), rh: col('run hrs'), lh: col('lost hrs'), st: col('stoppage reason'), rm: col('remark'), pr: col('process') };
+  var n = last - hr, jobs = [];
+  if (n > 0) {
+    var v = sh.getRange(hr + 1, 1, n, lc).getValues(), dv = sh.getRange(hr + 1, 1, n, lc).getDisplayValues();
+    for (var j = 0; j < n; j++) {
+      var dt = v[j][C.d]; if (!(dt instanceof Date)) { var ms = tsOf_(dt); if (!ms) continue; dt = new Date(ms); }
+      var g = function (k) { return k >= 0 ? String(dv[j][k]).trim() : ''; }, num = function (k) { var x = parseFloat(String(dv[j][k]).replace(/[^0-9.\-]/g, '')); return isNaN(x) ? 0 : x; };
+      if (!g(C.op) && !g(C.m)) continue;
+      jobs.push({ d: Utilities.formatDate(dt, TZ, 'yyyy-MM-dd'), sh: g(C.sh), u: g(C.u), fl: g(C.fl), m: g(C.m), op: g(C.op), it: g(C.it), t: num(C.t), a: num(C.a), s: g(C.s), e: g(C.e), rh: g(C.rh), lh: g(C.lh), st: g(C.st), rm: g(C.rm), pr: g(C.pr) });
+    }
+  }
+  var out = { kind: 'score', jobs: jobs, rows: [], at: Date.now() };
+  bigPut_(key, out, REG_TTL);
+  return out;
+}
+function scoreQuery_(me, r, data, q) {
+  if (q.photo) return { ok: true, photo: scorePhoto_(r, String(q.photo)) };
+  var ros = scoreRoster_(r), set = ros.set, minT = Number(set.MIN_TARGET || 0);
+  var unitNo = function (u) { var m = String(u || '').match(/unit\s*(\d+)/i); return m ? 'Unit ' + m[1] : String(u || '').trim(); };
+  var byName = {}; ros.ops.forEach(function (o) { [o.name.toLowerCase()].concat(o.alias).forEach(function (k) { (byName[k] = byName[k] || []).push(o); }); });
+  var match = function (name, unit) {
+    var c = byName[String(name).toLowerCase().trim()] || []; if (!c.length) return null;
+    if (c.length > 1) { var u = unitNo(unit), m = c.filter(function (o) { return unitNo(o.unit) === u; }); if (m.length) return m[0]; }
+    return c[0];
+  };
+  var days = {}; data.jobs.forEach(function (x) { days[x.d] = 1; }); var dayList = Object.keys(days).sort();
+  var from = String(q.from || ''), to = String(q.to || '');
+  if (!from && !to) { from = to = dayList[dayList.length - 1] || ''; }
+  var opF = String(q.op || '');
+  var jobs = [], ops = {};
+  data.jobs.forEach(function (x) {
+    if (from && x.d < from) return; if (to && x.d > to) return; if (x.t < minT && x.a < minT) return;
+    var o = match(x.op, x.u), key = o ? o.key : 'x-' + String(x.op).toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    if (opF && key !== opF) return;
+    if (!ops[key]) ops[key] = o ? { key: key, name: o.name, unit: o.unit, photo: o.photo } : { key: key, name: x.op || 'Unknown', unit: unitNo(x.u), photo: 0, unmatched: 1 };
+    var y = {}; for (var k in x) y[k] = x[k]; y.key = key; y.u = unitNo(x.u); jobs.push(y);
+  });
+  return { ok: true, kind: 'score', reg: { id: r.id, title: r.title, sheetUrl: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '' },
+    from: from, to: to, latest: dayList[dayList.length - 1] || '', jobs: jobs, ops: Object.keys(ops).map(function (k) { return ops[k]; }),
+    hit: Number(set.HIT_PCT || -5), watch: Number(set.WATCH_PCT || -15), stats: { total: jobs.length }, rows: [], at: data.at };
 }
