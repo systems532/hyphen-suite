@@ -181,15 +181,20 @@ function fmsBuild_(r, key) {
   var what = head[1], who = head[2], how = head[3], when = head[4], h6 = head[5];
   var clean = function (x) { return String(x || '').replace(/\s+/g, ' ').trim(); };
   // A step starts where "What" is filled and the column header is "Planned".
-  var starts = [];
-  for (var k = 1; k < lc; k++) if (clean(what[k]) && /^planned$/i.test(clean(h6[k]))) starts.push(k);
+  // Every "Planned" column starts a step; its name may sit in that column or up to two columns to the left.
+  var starts = [], at = {};
+  for (var k = 1; k < lc; k++) if (/^planned$/i.test(clean(h6[k]))) {
+    for (var b = k; b >= Math.max(1, k - 2); b--) if (clean(what[b])) { at[k] = b; break; }
+    if (at[k] != null) starts.push(k);
+  }
+  var pick = function (arr, k) { for (var b = k; b >= at[k]; b--) if (clean(arr[b])) return { v: clean(arr[b]), i: b }; return { v: '', i: k }; };
   var first = starts.length ? starts[0] : lc;
   var steps = [{ name: clean(what[1]) || 'Order received', who: clean(who[1]), how: clean(how[1]), sla: clean(when[1]), trigger: true }];
   starts.forEach(function (k, si) {
     var end = si + 1 < starts.length ? starts[si + 1] : lc, st = -1, dl = -1;
     for (var j = k + 2; j < end; j++) { var h = clean(h6[j]).toLowerCase(); if (st < 0 && (h === 'status' || h === 'yes/no')) st = j; if (dl < 0 && h === 'time delay') dl = j; }
-    var sla = clean(when[k]); if (sla && clean(when[k + 1])) sla += ' ' + clean(when[k + 1]); else if (/^\d+(\.\d+)?$/.test(sla)) sla += ' hrs';
-    steps.push({ name: clean(what[k]), who: clean(who[k]), how: clean(how[k]), sla: sla, p: k, a: k + 1, s: st, d: dl });
+    var w = pick(when, k), sla = w.v; if (sla && clean(when[w.i + 1])) sla += ' ' + clean(when[w.i + 1]); else if (/^\d+(\.\d+)?$/.test(sla)) sla += ' hrs';
+    steps.push({ name: pick(what, k).v, who: pick(who, k).v, how: pick(how, k).v, sla: sla, p: k, a: k + 1, s: st, d: dl });
   });
   var cols = []; for (var c0 = 0; c0 < first; c0++) cols.push(clean(h6[c0]) || ('Column ' + (c0 + 1)));
   // Only read as many rows as have an order key in column B (FMS tabs often carry formulas far below).
