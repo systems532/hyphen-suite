@@ -438,7 +438,7 @@ function alerts_(me, fresh) {
       var worst = late[0].by;
       add(worst > 3 * DAY ? 'critical' : 'warning', 'FMS delays', 'fms_' + id, late.length + ' overdue steps in ' + Object.keys(orders).length + ' orders',
         regs[id].title + ' · oldest delay ' + Math.floor(worst / DAY) + ' days', id,
-        late.slice(0, 8).map(function (x) { var st = steps[x.i + 1] || {}; return [(x.o.f[d.key] || ('Row ' + x.o.n)) + ' · ' + (field_(x.o, regs[id].titleField) || ''), (st.name || 'Step') + (st.who ? ' — ' + st.who : '') + ' · late ' + Math.max(1, Math.round(x.by / 3600e3)) + ' h', x.o.s[x.i][0]]; }));
+        late.slice(0, 8).map(function (x) { var st = steps[x.i + 1] || {}; return [(x.o.f[d.key] || ('Row ' + x.o.n)) + ' · ' + (field_(x.o, regs[id].titleField) || ''), (st.name || 'Step') + (st.who ? ' — ' + st.who : '') + ' · late ' + (x.by < 2 * DAY ? Math.max(1, Math.round(x.by / 3600e3)) + ' h' : Math.round(x.by / DAY) + ' days'), x.o.s[x.i][0]]; }));
     });
   });
 
@@ -451,14 +451,14 @@ function alerts_(me, fresh) {
     var due = a.emps.filter(function (e) { return e.active && !(e.off ? e.off.toLowerCase().indexOf(dowName) >= 0 : dow === 7); });
     if (!hol && due.length && hour >= 10.5) {
       var miss = due.filter(function (e) { return !byId[e.id]; });
-      if (miss.length) add(miss.length >= 3 ? 'warning' : 'info', 'Attendance', 'att_miss', miss.length + ' staff have not marked attendance today', 'Absent or not checked in yet', 'attendance', miss.map(function (e) { return [e.name, e.id + (e.shift ? ' · shift ' + e.shift : ''), 0]; }));
+      if (miss.length) add(miss.length >= 3 ? 'warning' : 'info', 'Attendance', 'att_miss', miss.length + (miss.length === 1 ? ' staff member has' : ' staff have') + ' not marked attendance today', 'Absent or not checked in yet', 'attendance', miss.map(function (e) { return [e.name, e.id + (e.shift ? ' · shift ' + e.shift : ''), 0]; }));
     }
     var late = recs.filter(function (x) { return x.late > 15; }).sort(function (x, y) { return y.late - x.late; });
-    if (late.length) add('info', 'Attendance', 'att_late', late.length + ' late arrivals today', 'More than 15 minutes after shift start', 'attendance', late.map(function (x) { return [x.name, 'In ' + x.in + ' · late ' + x.late + ' min', 0]; }));
+    if (late.length) add('info', 'Attendance', 'att_late', late.length + (late.length === 1 ? ' late arrival' : ' late arrivals') + ' today', 'More than 15 minutes after shift start', 'attendance', late.map(function (x) { return [x.name, 'In ' + x.in + ' · late ' + x.late + ' min', 0]; }));
     var outF = recs.filter(function (x) { return /outside/i.test(x.ifence) || /outside/i.test(x.ofence); });
-    if (outF.length) add('warning', 'Attendance', 'att_fence', outF.length + ' check-ins outside the geofence today', 'Selfie taken away from the allowed site', 'attendance', outF.map(function (x) { return [x.name, (x.isite || '') + (x.idist ? ' · ' + x.idist + ' m away' : ''), 0]; }));
+    if (outF.length) add('warning', 'Attendance', 'att_fence', outF.length + (outF.length === 1 ? ' check-in' : ' check-ins') + ' outside the geofence today', 'Selfie taken away from the allowed site', 'attendance', outF.map(function (x) { return [x.name, (x.isite || '') + (x.idist ? ' · ' + x.idist + ' m away' : ''), 0]; }));
     var face = a.alerts.filter(function (x) { return x.d === today; });
-    if (face.length) add('warning', 'Attendance', 'att_face', face.length + ' face-check alerts today', 'Selfie did not match the registered face', 'attendance', face.map(function (x) { return [x.name, x.stage + ' · ' + x.t, 0]; }));
+    if (face.length) add('warning', 'Attendance', 'att_face', face.length + (face.length === 1 ? ' face-check alert' : ' face-check alerts') + ' today', 'Selfie did not match the registered face', 'attendance', face.map(function (x) { return [x.name, x.stage + ' · ' + x.t, 0]; }));
   });
 
   var rank = { critical: 0, warning: 1, info: 2 };
