@@ -50,6 +50,7 @@ function regData_(r, fresh) {
   }
   if (r.kind === 'fms') return fmsBuild_(r, key);
   if (r.kind === 'score') return scoreBuild_(r, key);
+  if (r.kind === 'attend') return attendBuild_(r, key);
   var ss = SpreadsheetApp.openById(r.sheetId), sh = ss.getSheetByName(r.tab), form = '';
   try { var fu = ss.getFormUrl(), fm = fu && fu.match(/\/forms\/d\/([-\w]+)/); if (fm) form = 'https://docs.google.com/forms/d/' + fm[1] + '/viewform'; } catch (e) {}
   var v = sh.getDataRange().getValues(), d = sh.getDataRange().getDisplayValues();
@@ -94,6 +95,7 @@ function list_(s) { s = String(s || ''); return s.split(s.indexOf('|') >= 0 ? '|
 function regQuery_(me, q) {
   var r = regFor_(me, q.id), data = regData_(r, !!q.fresh && !q.offset), rows = data.rows;
   if (r.kind === 'score') return scoreQuery_(me, r, data, q);
+  if (r.kind === 'attend') return attendQuery_(me, r, data, q);
   if (r.kind === 'fms') return { ok: true, kind: 'fms', reg: { id: r.id, title: r.title, titleField: r.titleField, subtitleField: r.subtitleField, keyFields: list_(r.keyFields), qtyField: r.qtyField, dueField: r.statusField, sheetUrl: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '' }, form: data.form || '', key: data.key, steps: data.steps, orders: data.orders, stats: { total: data.orders.length }, rows: [], at: data.at };
   var tz = TZ, today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd'), now = Date.now();
   var facetNames = list_(r.filters), flagH = Number(r.flagHours || 0);
@@ -134,7 +136,7 @@ function regQuery_(me, q) {
 function regImage_(me, q) {
   var r = regFor_(me, q.reg), id = String(q.file || ''), size = Math.min(Math.max(Number(q.size) || 400, 100), 1600);
   if (!/^[-\w]{25,}$/.test(id)) throw new Error('Bad file.');
-  var data = regData_(r), known = data.rows.some(function (x) { return x.ph.some(function (p) { return p.id === id; }); });
+  var data = regData_(r), known = (data.pids && data.pids.indexOf(id) >= 0) || (data.rows || []).some(function (x) { return x.ph.some(function (p) { return p.id === id; }); });
   if (!known) throw new Error('File not in this register.');
   var c = CacheService.getScriptCache(), key = 'img_' + id + '_' + size, hit = c.get(key);
   if (hit) return { ok: true, data: hit };
@@ -294,4 +296,41 @@ function scoreQuery_(me, r, data, q) {
   return { ok: true, kind: 'score', reg: { id: r.id, title: r.title, sheetUrl: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '' },
     from: from, to: to, latest: dayList[dayList.length - 1] || '', jobs: jobs, ops: Object.keys(ops).map(function (k) { return ops[k]; }),
     hit: Number(set.HIT_PCT || -5), watch: Number(set.WATCH_PCT || -15), stats: { total: jobs.length }, rows: [], at: data.at };
+}
+
+/* =====================================================================
+ * Attendance (Haazari): read-only view of the attendance app's sheet —
+ * Employees, Attendance, FaceAlerts, Holidays. Staff links are untouched.
+ * ===================================================================== */
+function attendBuild_(r, key) {
+  var ss = SpreadsheetApp.openById(r.sheetId), pids = {};
+  var tab = function (name) {
+    var sh = ss.getSheetByName(name); if (!sh || sh.getLastRow() < 2) return [];
+    var v = sh.getDataRange().getValues(), d = sh.getDataRange().getDisplayValues(), h = d[0].map(function (x) { return String(x).trim(); });
+    return d.slice(1).map(function (row, i) { var o = {}; h.forEach(function (k, j) { if (k) o[k] = row[j]; }); o._v = v[i + 1]; o._h = h; return o; });
+  };
+  var day = function (o, k) { var j = o._h.indexOf(k), x = j >= 0 ? o._v[j] : ''; return x instanceof Date ? Utilities.formatDate(x, TZ, 'yyyy-MM-dd') : String(o[k] || '').slice(0, 10); };
+  var hm = function (s) { var m = String(s || '').match(/(\d{1,2}):(\d{2})(?::\d{2})?\s*(AM|PM)?/i); if (!m) return ''; var h = +m[1]; if (m[3]) { if (/pm/i.test(m[3]) && h < 12) h += 12; if (/am/i.test(m[3]) && h === 12) h = 0; } return (h < 10 ? '0' : '') + h + ':' + m[2]; };
+  var pid = function (u) { var ids = driveIds_(u); if (ids[0]) pids[ids[0]] = 1; return ids[0] || ''; };
+  var emps = tab('Employees').filter(function (e) { return e.EmpID; }).map(function (e) {
+    return { id: e.EmpID, name: String(e.Name).trim(), active: !/^n/i.test(e.Active), shift: [e.ShiftStart, e.ShiftEnd].filter(String).join('–'), off: String(e.WeeklyOff || '').trim(), type: e.StaffType || '', face: pid(e.FacePhoto), faceOn: !!e.FaceRegisteredOn };
+  });
+  var att = tab('Attendance').filter(function (a) { return a.EmpID; }).map(function (a) {
+    var hasOut = String(a.OutTime || '').trim() !== '' && /:\d{2}/.test(String(a.OutTime));
+    return { d: day(a, 'Date'), id: a.EmpID, name: String(a.Name).trim(), st: a.Status, in: hm(a.InTime), out: hasOut ? hm(a.OutTime) : '', ip: pid(a.InPhoto), op: pid(a.OutPhoto),
+      isite: a.InSite, ifence: a.InFence, idist: a.InDistanceM, imap: a.InMap, osite: a.OutSite, ofence: a.OutFence, omap: a.OutMap,
+      wm: Number(a.WorkedMin) || 0, late: Number(a.LateMin) || 0, early: Number(a.EarlyExitMin) || 0, ot: Number(a.OvertimeMin) || 0, shift: a.ShiftUsed, flags: a.Flags, note: a.Note, iface: a.InFace, oface: a.OutFace };
+  });
+  var alerts = tab('FaceAlerts').map(function (x) { return { d: day(x, 'Date'), t: x.Time, id: x.EmpID, name: x.Name, stage: x.Stage, why: x.Reason, dist: x.Distance, p: pid(x.Photo) }; }).filter(function (x) { return x.d; });
+  var hol = tab('Holidays').map(function (x) { return { d: day(x, 'Date'), why: x.Reason }; }).filter(function (x) { return x.d; });
+  var out = { kind: 'attend', emps: emps, att: att, alerts: alerts, hol: hol, pids: Object.keys(pids), rows: [], at: Date.now() };
+  bigPut_(key, out, REG_TTL);
+  return out;
+}
+function attendQuery_(me, r, data, q) {
+  var today = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd'), from = String(q.from || today), to = String(q.to || from);
+  var inR = function (d) { return d >= from && d <= to; };
+  return { ok: true, kind: 'attend', reg: { id: r.id, title: r.title, sheetUrl: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '' },
+    from: from, to: to, today: today, emps: data.emps, att: data.att.filter(function (a) { return inR(a.d); }), alerts: data.alerts.filter(function (a) { return inR(a.d); }), hol: data.hol,
+    stats: { total: data.att.length }, rows: [], at: data.at };
 }
