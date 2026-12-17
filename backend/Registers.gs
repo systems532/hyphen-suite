@@ -5,7 +5,7 @@
  * "Registers" tab of the database. Access is controlled through an Apps
  * item whose link is "#reg:<register id>".
  * ===================================================================== */
-var REG_TTL = 120; // seconds a register stays cached
+var REG_TTL = 21600; // cached copy kept up to 6 h; reloaded as soon as the sheet changes
 
 function registers_() { return rows_('Registers'); }
 function regFor_(me, id) {
@@ -36,8 +36,18 @@ function driveIds_(v) {
   return out;
 }
 /** Loads a register sheet into {cols, photoCols, rows} with newest first. Cached. */
-function regData_(r) {
-  var key = 'reg_' + r.id, hit = bigGet_(key); if (hit) return hit;
+function regData_(r, fresh) {
+  var key = 'reg_' + r.id, c = CacheService.getScriptCache();
+  if (!fresh) {
+    var hit = bigGet_(key);
+    if (hit) {
+      // Cheap change check (at most once a minute): reload only if the sheet was edited after our copy.
+      if (Date.now() - hit.at < 60000 || c.get('chk_' + r.id)) return hit;
+      var lu = 0; try { lu = DriveApp.getFileById(r.sheetId).getLastUpdated().getTime(); } catch (e) {}
+      c.put('chk_' + r.id, '1', 60);
+      if (lu && lu <= hit.at) return hit;
+    }
+  }
   var ss = SpreadsheetApp.openById(r.sheetId), sh = ss.getSheetByName(r.tab), form = '';
   try { var fu = ss.getFormUrl(), fm = fu && fu.match(/\/forms\/d\/([-\w]+)/); if (fm) form = 'https://docs.google.com/forms/d/' + fm[1] + '/viewform'; } catch (e) {}
   var v = sh.getDataRange().getValues(), d = sh.getDataRange().getDisplayValues();
@@ -80,7 +90,7 @@ function list_(s) { s = String(s || ''); return s.split(s.indexOf('|') >= 0 ? '|
 
 /** Main register query: filters, search, stats, facets and one page of rows. */
 function regQuery_(me, q) {
-  var r = regFor_(me, q.id), data = regData_(r), rows = data.rows;
+  var r = regFor_(me, q.id), data = regData_(r, !!q.fresh && !q.offset), rows = data.rows;
   var tz = TZ, today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd'), now = Date.now();
   var facetNames = list_(r.filters), flagH = Number(r.flagHours || 0);
   var fv = String(r.flagValue || ''), fm = fv.match(/^\s*(<=|>=|<|>)\s*(-?[\d.]+)\s*$/);
