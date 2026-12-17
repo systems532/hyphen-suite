@@ -99,9 +99,7 @@ function regQuery_(me, q) {
   if (r.kind === 'fms') return { ok: true, kind: 'fms', reg: { id: r.id, title: r.title, titleField: r.titleField, subtitleField: r.subtitleField, keyFields: list_(r.keyFields), qtyField: r.qtyField, dueField: r.statusField, sheetUrl: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '' }, form: data.form || '', key: data.key, steps: data.steps, orders: data.orders, stats: { total: data.orders.length }, rows: [], at: data.at };
   var tz = TZ, today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd'), now = Date.now();
   var facetNames = list_(r.filters), flagH = Number(r.flagHours || 0);
-  var fv = String(r.flagValue || ''), fm = fv.match(/^\s*(<=|>=|<|>)\s*(-?[\d.]+)\s*$/);
-  function fhit(v) { if (!fm) return norm_(v) === norm_(fv); var n = parseFloat(String(v).replace(/[^0-9.\-]/g, '')), t = Number(fm[2]); if (isNaN(n) || String(v).trim() === '') return false; return fm[1] === '<=' ? n <= t : fm[1] === '>=' ? n >= t : fm[1] === '<' ? n < t : n > t; }
-  function flagged(x) { return r.flagField && fhit(field_(x, r.flagField)) && (!flagH || (now - x.ts) > flagH * 3600e3); }
+  var flagged = flagFn_(r, now);
   var from = Number(q.from || 0), to = Number(q.to || 0), s = norm_(q.q), fs = q.filters || {};
   var hits = rows.filter(function (x) {
     if (from && x.ts < from) return false;
@@ -122,6 +120,17 @@ function regQuery_(me, q) {
     stats.photos += x.ph.length;
     if (r.qtyField) { var n = parseFloat(String(field_(x, r.qtyField)).replace(/[^0-9.\-]/g, '')); if (!isNaN(n)) { var u = String(r.unitField || '').charAt(0) === '=' ? r.unitField.slice(1) : (field_(x, r.unitField) || ''); qty[u] = (qty[u] || 0) + n; } }
   });
+  // Chart data: entries per day for the selected span (default last 30 days), previous-week count, top values.
+  var dayMs = 864e5, spanTo = to || now, spanFrom = from || (spanTo - 29 * dayMs);
+  if (spanTo - spanFrom > 61 * dayMs) spanFrom = spanTo - 61 * dayMs;
+  var daily = {}, dkeys = [];
+  for (var t = spanFrom; t <= spanTo + 1; t += dayMs) { var dk = Utilities.formatDate(new Date(t), tz, 'yyyy-MM-dd'); if (!(dk in daily)) { daily[dk] = 0; dkeys.push(dk); } }
+  hits.forEach(function (x) { if (x.ts >= spanFrom - dayMs && x.ts <= spanTo + dayMs) { var dk = Utilities.formatDate(new Date(x.ts), tz, 'yyyy-MM-dd'); if (dk in daily) daily[dk]++; } });
+  stats.prev = rows.filter(function (x) { return x.ts > now - 14 * dayMs && x.ts <= weekAgo; }).length;
+  var top = facetNames.slice(0, 2).map(function (name) {
+    var seen = {}; hits.forEach(function (x) { var v = String(field_(x, name)).trim(); if (v) seen[v] = (seen[v] || 0) + 1; });
+    return { name: name, items: Object.keys(seen).sort(function (a, b) { return seen[b] - seen[a]; }).slice(0, 6).map(function (k) { return [k, seen[k]]; }) };
+  }).filter(function (x) { return x.items.length > 1; });
   var facets = {};
   facetNames.forEach(function (name) {
     var seen = {}; rows.forEach(function (x) { var v = String(field_(x, name)).trim(); if (v) seen[v] = (seen[v] || 0) + 1; });
@@ -129,7 +138,7 @@ function regQuery_(me, q) {
   });
   var off = Number(q.offset || 0), lim = q.all ? hits.length : Math.min(Number(q.limit || 30), 100);
   var page = hits.slice(off, off + lim).map(function (x) { return { n: x.n, ts: x.ts, f: x.f, ph: x.ph, flag: flagged(x) }; });
-  return { ok: true, reg: { id: r.id, title: r.title, titleField: r.titleField, subtitleField: r.subtitleField, keyFields: list_(r.keyFields), statusField: r.statusField, qtyField: r.qtyField, unitField: r.unitField, flagLabel: r.flagLabel, filters: facetNames, sheetUrl: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '' }, form: data.form || '', cols: data.cols, stats: stats, qty: qty, facets: facets, rows: page, next: off + lim < hits.length ? off + lim : null, at: data.at };
+  return { ok: true, reg: { id: r.id, title: r.title, titleField: r.titleField, subtitleField: r.subtitleField, keyFields: list_(r.keyFields), statusField: r.statusField, qtyField: r.qtyField, unitField: r.unitField, flagLabel: r.flagLabel, filters: facetNames, sheetUrl: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '' }, form: data.form || '', cols: data.cols, stats: stats, qty: qty, facets: facets, daily: dkeys.map(function (k) { return [k, daily[k]]; }), top: top, rows: page, next: off + lim < hits.length ? off + lim : null, at: data.at };
 }
 
 /** Image proxy: returns a resized image for a Drive file that belongs to a register the user may open. */
@@ -165,6 +174,7 @@ function saveRegister_(me, r) {
 /** Time trigger: keeps every register warm so staff never wait for a cold sheet read. */
 function warmRegisters() {
   registers_().forEach(function (r) { try { regData_(r, true); } catch (e) { console.warn('warm ' + r.id + ': ' + e); } });
+  try { alerts_({ role: 'admin' }, true); } catch (e) { console.warn('alerts: ' + e); }
 }
 /** Run once from the editor to install the 10-minute warm-up trigger. */
 function installWarmTrigger() {
@@ -333,4 +343,127 @@ function attendQuery_(me, r, data, q) {
   return { ok: true, kind: 'attend', reg: { id: r.id, title: r.title, sheetUrl: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '' },
     from: from, to: to, today: today, emps: data.emps, att: data.att.filter(function (a) { return inR(a.d); }), alerts: data.alerts.filter(function (a) { return inR(a.d); }), hol: data.hol,
     stats: { total: data.att.length }, rows: [], at: data.at };
+}
+
+
+/** Flag rule of a register: "value" or a number rule like "<=3", optionally only after N hours. */
+function flagFn_(r, now) {
+  var flagH = Number(r.flagHours || 0), fv = String(r.flagValue || ''), fm = fv.match(/^\s*(<=|>=|<|>)\s*(-?[\d.]+)\s*$/);
+  function fhit(v) { if (!fm) return norm_(v) === norm_(fv); var n = parseFloat(String(v).replace(/[^0-9.\-]/g, '')), t = Number(fm[2]); if (isNaN(n) || String(v).trim() === '') return false; return fm[1] === '<=' ? n <= t : fm[1] === '>=' ? n >= t : fm[1] === '<' ? n < t : n > t; }
+  return function (x) { return !!r.flagField && fhit(field_(x, r.flagField)) && (!flagH || (now - x.ts) > flagH * 3600e3); };
+}
+
+/* =====================================================================
+ * Alerts centre: one list of everything that needs attention, built from
+ * the cached register data (no extra sheet reads when caches are warm).
+ * sev: critical | warning | info
+ * ===================================================================== */
+function alerts_(me, fresh) {
+  if (me.role !== 'admin') return { ok: true, alerts: [], at: Date.now() };
+  var c = CacheService.getScriptCache();
+  if (!fresh) { var hit = c.get('alerts'); if (hit) return JSON.parse(hit); }
+  var now = Date.now(), DAY = 864e5, d0 = new Date();
+  var fmt = function (t, f) { return Utilities.formatDate(new Date(t), TZ, f || 'yyyy-MM-dd'); };
+  var today = fmt(now), hour = Number(fmt(now, 'H')) + Number(fmt(now, 'm')) / 60, dow = Number(fmt(now, 'u')); // 1 = Mon … 7 = Sun
+  var nice = function (t) { return t ? fmt(t, 'd MMM') : '—'; };
+  var daysAgo = function (t) { var n = Math.floor((now - t) / DAY); return n <= 0 ? 'today' : n === 1 ? 'yesterday' : n + ' days ago'; };
+  var regs = {}; registers_().forEach(function (r) { regs[r.id] = r; });
+  var out = [];
+  var add = function (sev, cat, id, title, detail, reg, items) { out.push({ id: id + '_' + today, sev: sev, cat: cat, title: title, detail: detail || '', reg: reg || '', items: (items || []).slice(0, 8), at: now }); };
+  var data = function (id) { return regs[id] ? regData_(regs[id], false) : null; };
+  var safe = function (name, fn) { try { fn(); } catch (e) { add('info', 'System', 'err_' + name, 'Could not check ' + name, String(e && e.message || e)); } };
+  var field = function (x, name) { return String(field_(x, name) || '').trim(); };
+
+  // 1. Flag rules of form registers (QC not updated, low feedback, Busy not updated, RM form missed).
+  var flagWin = { incoming: 60, 'client-feedback': 30 };
+  Object.keys(regs).forEach(function (id) {
+    var r = regs[id]; if (r.kind || !r.flagField || !r.flagLabel) return;
+    safe(r.title, function () {
+      var d = data(id), fl = flagFn_(r, now), win = (flagWin[id] || 7) * DAY;
+      var hits = d.rows.filter(function (x) { return x.ts > now - win && fl(x); });
+      if (!hits.length) return;
+      var sev = id === 'incoming' ? 'critical' : 'warning';
+      add(sev, 'Quality & compliance', 'flag_' + id, r.flagLabel + ' — ' + hits.length + (hits.length === 1 ? ' entry' : ' entries'),
+        r.title + (id === 'incoming' ? ' · pending more than ' + r.flagHours + ' h' : ' · last ' + (flagWin[id] || 7) + ' days'), id,
+        hits.slice(0, 8).map(function (x) { return [field(x, r.titleField) || ('Row ' + x.n), field(x, r.subtitleField), x.ts]; }));
+    });
+  });
+
+  // 2. Process gaps between linked registers.
+  safe('QC job cards', function () {
+    var dis = data('dispatch'), qc = data('qc-jobcards'); if (!dis || !qc) return;
+    var lastQc = qc.rows.length ? qc.rows[0].ts : 0;
+    var after = dis.rows.filter(function (x) { return x.ts > lastQc; });
+    if (after.length) add(after.length >= 3 ? 'critical' : 'warning', 'Process gaps', 'gap_qc', after.length + ' dispatches since the last QC job card',
+      'Last QC job card ' + nice(lastQc) + ' (' + daysAgo(lastQc) + '). Every dispatch should have a job card.', 'qc-jobcards',
+      after.slice(0, 8).map(function (x) { return [field(x, regs.dispatch.titleField), field(x, regs.dispatch.subtitleField), x.ts]; }));
+  });
+  safe('Raw material testing', function () {
+    var inc = data('incoming'), rm = data('rm-testing'); if (!inc || !rm) return;
+    var lastRm = rm.rows.length ? rm.rows[0].ts : 0;
+    var after = inc.rows.filter(function (x) { return x.ts > lastRm; }), old = after.filter(function (x) { return now - x.ts > 2 * DAY; });
+    if (after.length) add(old.length ? 'critical' : 'info', 'Process gaps', 'gap_rm', after.length + ' incoming lots since the last raw material test',
+      'Last test ' + nice(lastRm) + ' (' + daysAgo(lastRm) + ')' + (old.length ? ' · ' + old.length + ' past the 48-hour testing limit' : ' · still within 48 hours'), 'rm-testing',
+      after.slice(0, 8).map(function (x) { return [field(x, regs.incoming.titleField), field(x, regs.incoming.subtitleField), x.ts]; }));
+  });
+
+  // 3. Daily entries missing / registers gone quiet.
+  safe('Production entries', function () {
+    var p = data('production'); if (!p || dow === 7 || hour < 11) return;
+    var n = p.rows.filter(function (x) { return fmt(x.ts) === today; }).length;
+    if (!n) add('warning', 'Daily entries', 'nodaily_production', 'No production entry yet today', 'Last entry ' + nice(p.rows[0] && p.rows[0].ts) + ' · check with the shift supervisor', 'production');
+  });
+  var quiet = { 'qc-jobcards': 7, 'rm-testing': 4, dispatch: 7, 'accounts-checklist': 3, 'data-compliance': 3, production: 2, incoming: 7 };
+  Object.keys(quiet).forEach(function (id) {
+    if (!regs[id]) return;
+    safe(regs[id].title, function () {
+      var d = data(id), last = d.rows.length ? d.rows[0].ts : 0;
+      if (last && now - last > quiet[id] * DAY) add(now - last > 30 * DAY ? 'warning' : 'info', 'Daily entries', 'quiet_' + id, regs[id].title + ': no entries for ' + Math.floor((now - last) / DAY) + ' days', 'Last entry ' + nice(last) + '. Is the form still being filled?', id);
+    });
+  });
+
+  // 4. FMS: overdue steps.
+  ['tender-fms', 'crm-fms'].forEach(function (id) {
+    if (!regs[id]) return;
+    safe(regs[id].title, function () {
+      var d = data(id), late = [], steps = d.steps;
+      d.orders.forEach(function (o) {
+        var lastDone = -1; o.s.forEach(function (x, i) { if (x[1]) lastDone = i; });
+        if (lastDone === o.s.length - 1) return; // completed
+        o.s.forEach(function (x, i) { if (x[0] && !x[1] && now > x[0]) late.push({ o: o, i: i, by: now - x[0] }); });
+      });
+      if (!late.length) return;
+      late.sort(function (a, b) { return b.by - a.by; });
+      var orders = {}; late.forEach(function (x) { orders[x.o.n] = 1; });
+      var worst = late[0].by;
+      add(worst > 3 * DAY ? 'critical' : 'warning', 'FMS delays', 'fms_' + id, late.length + ' overdue steps in ' + Object.keys(orders).length + ' orders',
+        regs[id].title + ' · oldest delay ' + Math.floor(worst / DAY) + ' days', id,
+        late.slice(0, 8).map(function (x) { var st = steps[x.i + 1] || {}; return [(x.o.f[d.key] || ('Row ' + x.o.n)) + ' · ' + (field_(x.o, regs[id].titleField) || ''), (st.name || 'Step') + (st.who ? ' — ' + st.who : '') + ' · late ' + Math.max(1, Math.round(x.by / 3600e3)) + ' h', x.o.s[x.i][0]]; }));
+    });
+  });
+
+  // 5. Attendance today.
+  if (regs.attendance) safe('Attendance', function () {
+    var a = data('attendance'); if (!a) return;
+    var hol = a.hol.some(function (h) { return h.d === today; });
+    var recs = a.att.filter(function (x) { return x.d === today; }), byId = {}; recs.forEach(function (x) { byId[x.id] = x; });
+    var dowName = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'][dow - 1];
+    var due = a.emps.filter(function (e) { return e.active && !(e.off ? e.off.toLowerCase().indexOf(dowName) >= 0 : dow === 7); });
+    if (!hol && due.length && hour >= 10.5) {
+      var miss = due.filter(function (e) { return !byId[e.id]; });
+      if (miss.length) add(miss.length >= 3 ? 'warning' : 'info', 'Attendance', 'att_miss', miss.length + ' staff have not marked attendance today', 'Absent or not checked in yet', 'attendance', miss.map(function (e) { return [e.name, e.id + (e.shift ? ' · shift ' + e.shift : ''), 0]; }));
+    }
+    var late = recs.filter(function (x) { return x.late > 15; }).sort(function (x, y) { return y.late - x.late; });
+    if (late.length) add('info', 'Attendance', 'att_late', late.length + ' late arrivals today', 'More than 15 minutes after shift start', 'attendance', late.map(function (x) { return [x.name, 'In ' + x.in + ' · late ' + x.late + ' min', 0]; }));
+    var outF = recs.filter(function (x) { return /outside/i.test(x.ifence) || /outside/i.test(x.ofence); });
+    if (outF.length) add('warning', 'Attendance', 'att_fence', outF.length + ' check-ins outside the geofence today', 'Selfie taken away from the allowed site', 'attendance', outF.map(function (x) { return [x.name, (x.isite || '') + (x.idist ? ' · ' + x.idist + ' m away' : ''), 0]; }));
+    var face = a.alerts.filter(function (x) { return x.d === today; });
+    if (face.length) add('warning', 'Attendance', 'att_face', face.length + ' face-check alerts today', 'Selfie did not match the registered face', 'attendance', face.map(function (x) { return [x.name, x.stage + ' · ' + x.t, 0]; }));
+  });
+
+  var rank = { critical: 0, warning: 1, info: 2 };
+  out.sort(function (a, b) { return rank[a.sev] - rank[b.sev]; });
+  var res = { ok: true, alerts: out, at: now };
+  try { c.put('alerts', JSON.stringify(res), 300); } catch (e) {}
+  return res;
 }
