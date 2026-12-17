@@ -42,7 +42,7 @@ function regData_(r, fresh) {
     var hit = bigGet_(key);
     if (hit) {
       // Cheap change check (at most once a minute): reload only if the sheet was edited after our copy.
-      if (Date.now() - hit.at < 60000 || c.get('chk_' + r.id)) return hit;
+      if (Date.now() - hit.at < 120000 || c.get('chk_' + r.id)) return hit;
       var lu = 0; try { lu = DriveApp.getFileById(r.sheetId).getLastUpdated().getTime(); } catch (e) {}
       c.put('chk_' + r.id, '1', 60);
       if (lu && lu <= hit.at) return hit;
@@ -154,4 +154,15 @@ function saveRegister_(me, r) {
   list.forEach(function (x, k) { if (x.id === clean.id) { list[k] = clean; found = true; } }); if (!found) list.push(clean);
   writeRows_('Registers', list); CacheService.getScriptCache().remove('reg_' + clean.id + '_n'); log_(me.name, 'Saved register ' + clean.title);
   return { ok: true, registers: rows_('Registers') };
+}
+
+/** Time trigger: keeps every register warm so staff never wait for a cold sheet read. */
+function warmRegisters() {
+  registers_().forEach(function (r) { try { regData_(r, true); } catch (e) { console.warn('warm ' + r.id + ': ' + e); } });
+}
+/** Run once from the editor to install the 10-minute warm-up trigger. */
+function installWarmTrigger() {
+  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'warmRegisters') ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('warmRegisters').timeBased().everyMinutes(10).create();
+  warmRegisters();
 }
