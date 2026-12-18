@@ -43,7 +43,7 @@ function regData_(r, fresh) {
     if (hit) {
       // Cheap change check (at most once a minute): reload only if the sheet was edited after our copy.
       if (Date.now() - hit.at < 120000 || c.get('chk_' + r.id)) return hit;
-      if (r.kind === 'mis') { if (Date.now() - hit.at < 900000) return hit; } else {
+      if (r.kind === 'mis') { if (Date.now() - hit.at < 900000) return hit; } else if (r.kind === 'comply') { if (Date.now() - hit.at < 180000) return hit; } else {
       var lu = 0; try { lu = DriveApp.getFileById(r.sheetId).getLastUpdated().getTime(); } catch (e) {}
       c.put('chk_' + r.id, '1', 60);
       if (lu && lu <= hit.at) return hit; }
@@ -53,6 +53,7 @@ function regData_(r, fresh) {
   if (r.kind === 'score') return scoreBuild_(r, key);
   if (r.kind === 'attend') return attendBuild_(r, key);
   if (r.kind === 'mis') return misBuild_(r, key);
+  if (r.kind === 'comply') return compBuild_(r, key);
   var ss = SpreadsheetApp.openById(r.sheetId), sh = ss.getSheetByName(r.tab), form = '';
   try { var fu = ss.getFormUrl(), fm = fu && fu.match(/\/forms\/d\/([-\w]+)/); if (fm) form = 'https://docs.google.com/forms/d/' + fm[1] + '/viewform'; } catch (e) {}
   var v = sh.getDataRange().getValues(), d = sh.getDataRange().getDisplayValues();
@@ -98,6 +99,7 @@ function regQuery_(me, q) {
   var r = regFor_(me, q.id), data = regData_(r, !!q.fresh && !q.offset), rows = data.rows;
   if (r.kind === 'score') return scoreQuery_(me, r, data, q);
   if (r.kind === 'attend') return attendQuery_(me, r, data, q);
+  if (r.kind === 'comply') return compQuery_(me, r, data);
   if (r.kind === 'mis') return { ok: true, kind: 'mis', reg: { id: r.id, title: r.title }, srcs: data.srcs.map(function (x) { var y = JSON.parse(JSON.stringify(x)); if (me.role !== 'admin') y.url = ''; return y; }), who: data.who, ev: data.ev, today: misDay_(Date.now()), at: data.at };
   if (r.kind === 'fms') return { ok: true, kind: 'fms', reg: { id: r.id, title: r.title, titleField: r.titleField, subtitleField: r.subtitleField, keyFields: list_(r.keyFields), qtyField: r.qtyField, dueField: r.statusField, sheetUrl: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '' }, form: data.form || '', key: data.key, steps: data.steps, orders: data.orders, stats: { total: data.orders.length }, rows: [], at: data.at };
   var tz = TZ, today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd'), now = Date.now();
@@ -468,6 +470,9 @@ function alerts_(me, fresh) {
     if (face.length) add('warning', 'Attendance', 'att_face', face.length + (face.length === 1 ? ' face-check alert' : ' face-check alerts') + ' today', 'Selfie did not match the registered face', 'attendance', face.map(function (x) { return [x.name, x.stage + ' · ' + x.t, 0]; }));
   });
 
+  // 6. Compliance Tracker: new entries and items waiting for a check.
+  Object.keys(regs).forEach(function (id) { if (regs[id].kind === 'comply') safe(regs[id].title, function () { compAlerts_(add, data(id), now, id); }); });
+
   var rank = { critical: 0, warning: 1, info: 2 };
   out.sort(function (a, b) { return rank[a.sev] - rank[b.sev]; });
   var res = { ok: true, alerts: out, at: now };
@@ -564,4 +569,95 @@ function misBuild_(r, key) {
   var data = { kind: 'mis', srcs: out, who: who, ev: ev, rows: [], at: now };
   bigPut_(key, data, REG_TTL);
   return data;
+}
+
+/* =====================================================================
+ * Compliance Tracker (kind 'comply'): incoming / testing / dispatch /
+ * in-process checks from the tracker sheet, with review entries saved
+ * back to its manual columns. The tracker's own script keeps syncing rows.
+ * ===================================================================== */
+var COMP_ = {
+  in: { tab: 'Incoming_Report', date: 2, extra: 20, f: { fm: 12, tr: 14, td: 15, tm: 18, rm: 20 } },
+  out: { tab: 'Dispatch_Report', date: 2, extra: 17, f: { fm: 13, im: 15, rm: 17 } }
+};
+var COMP_X_ = ['Remark', 'Updated By', 'Updated At'];
+function compForm_(id) { try { var u = SpreadsheetApp.openById(id).getFormUrl(), m = u && u.match(/\/forms\/d\/([-\w]+)/); return m ? 'https://docs.google.com/forms/d/' + m[1] + '/viewform' : ''; } catch (e) { return ''; } }
+function compOpts_(sh, col, dflt) {
+  try { var v = sh.getRange(2, col).getDataValidation(); if (v && v.getCriteriaType() === SpreadsheetApp.DataValidationCriteria.VALUE_IN_LIST) return v.getCriteriaValues()[0].map(String); } catch (e) {}
+  return dflt;
+}
+function compBuild_(r, key) {
+  var o = scoreOpts_(r), ss = SpreadsheetApp.openById(r.sheetId), now = Date.now();
+  var rd = function (cfg) {
+    var sh = ss.getSheetByName(cfg.tab), last = sh.getLastRow(), lc = Math.max(sh.getLastColumn(), cfg.extra + 2);
+    if (last < 2) return { sh: sh, v: [], d: [] };
+    var rg = sh.getRange(2, 1, last - 1, lc); return { sh: sh, v: rg.getValues(), d: rg.getDisplayValues() };
+  };
+  var day = function (x) { var t = misMs_(x); return t ? misDay_(t) : 0; };
+  var I = rd(COMP_.in), D = rd(COMP_.out), inc = [], dsp = [];
+  I.v.forEach(function (x, i) {
+    var s = I.d[i]; if (!s[0]) return;
+    inc.push({ n: i + 2, k: s[0], ft: misMs_(x[1]), d: day(x[2]), u: s[3], p: s[4], i: s[5], c: s[6], q: s[7], by: String(s[8]).replace(/@.*/, ''), fd: s[9], fa: s[10], fm: s[11], ff: s[12], tr: s[13], td: s[14], tdd: s[15], ta: s[16], tm: s[17], tf: s[18], rm: s[19] || '', ub: s[20] || '', ua: misMs_(x[21]) || 0 });
+  });
+  D.v.forEach(function (x, i) {
+    var s = D.d[i]; if (!s[0]) return;
+    dsp.push({ n: i + 2, k: s[0], ft: misMs_(x[1]), d: day(x[2]), u: s[3], p: s[4], i: s[5], c: s[6], q: s[7], v: s[8], by: s[9], fd: s[10], fa: s[11], fm: s[12], ff: s[13], im: s[14], if: s[15], rm: s[16] || '', ub: s[17] || '', ua: misMs_(x[18]) || 0 });
+  });
+  var set = {}, sv = misVals_(ss, 'Settings'); (sv.d || []).forEach(function (x, i) { if (x[0]) set[norm_(x[0])] = { d: x[1], v: sv.v[i][1] }; });
+  var g = function (k) { for (var n in set) if (n.indexOf(k) === 0) return set[n]; return null; };
+  var doers = {}, sum = misVals_(ss, 'Summary');
+  (sum.d || []).forEach(function (x) { var k0 = norm_(x[0]); if (/on time\?$/.test(k0) && x[1] && !/^\d/.test(x[1])) doers[k0.split(' ')[0]] = String(x[1]).trim(); });
+  var data = {
+    kind: 'comply', inc: inc, dsp: dsp, doers: doers, rows: [], at: now,
+    opts: { fm: compOpts_(I.sh, 12, ['On Time', 'Late']), tr: compOpts_(I.sh, 14, ['Yes', 'No']), tm: compOpts_(I.sh, 18, ['On Time', 'Late', 'Not Done', 'Not Required']), dfm: compOpts_(D.sh, 13, ['On Time', 'Late']), im: compOpts_(D.sh, 15, ['On Time', 'Late', 'Not Filled', 'Not Required']) },
+    forms: { in: o.incoming ? compForm_(o.incoming) : '', out: o.dispatch ? compForm_(o.dispatch) : '' },
+    set: { start: g('report start') ? g('report start').d : '', gin: g('incoming form grace') ? Number(g('incoming form grace').v) || 0 : 0, gtest: g('testing grace') ? Number(g('testing grace').v) || 0 : 0, gout: g('dispatch form grace') ? Number(g('dispatch form grace').v) || 0 : 0, sync: g('last sync') ? misMs_(g('last sync').v) : 0 }
+  };
+  bigPut_(key, data, REG_TTL);
+  return data;
+}
+function compQuery_(me, r, data) {
+  var out = JSON.parse(JSON.stringify(data)); delete out.rows;
+  out.ok = true; out.reg = { id: r.id, title: r.title }; out.today = misDay_(Date.now());
+  out.canEdit = true; out.sheetUrl = me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '';
+  return out;
+}
+function compSave_(me, q) {
+  var r = regFor_(me, q.id); if (r.kind !== 'comply') throw new Error('Not a compliance register.');
+  var cfg = COMP_[q.side]; if (!cfg) throw new Error('Unknown section.');
+  var lock = LockService.getScriptLock(); lock.waitLock(20000);
+  try {
+    var key = 'reg_' + r.id, data = bigGet_(key) || compBuild_(r, key);
+    var sh = SpreadsheetApp.openById(r.sheetId).getSheetByName(cfg.tab), n = Number(q.n) || 0;
+    if (n < 2 || String(sh.getRange(n, 1).getDisplayValue()) !== String(q.k)) {
+      var ks = sh.getRange(2, 1, Math.max(1, sh.getLastRow() - 1), 1).getDisplayValues(); n = 0;
+      for (var i = 0; i < ks.length; i++) if (ks[i][0] === String(q.k)) { n = i + 2; break; }
+      if (!n) return { ok: false, error: 'This entry was not found in the sheet any more. Please refresh.' };
+    }
+    var h = sh.getRange(1, cfg.extra, 1, 3).getValues()[0];
+    if (h.join('') !== COMP_X_.join('')) sh.getRange(1, cfg.extra, 1, 3).setValues([COMP_X_]).setFontWeight('bold').setBackground('#d9ead3').setWrap(true);
+    var f = q.f || {}, okv = { fm: q.side === 'in' ? data.opts.fm : data.opts.dfm, tr: data.opts.tr, tm: data.opts.tm, im: data.opts.im };
+    Object.keys(f).forEach(function (k) {
+      var col = cfg.f[k]; if (!col) return; var v = f[k] == null ? '' : String(f[k]).trim();
+      if (k === 'td') { var cell = sh.getRange(n, col); if (!v) cell.clearContent(); else { var m = v.match(/^(\d{4})-(\d{2})-(\d{2})$/); if (!m) throw new Error('Test date is not valid.'); cell.setValue(new Date(+m[1], +m[2] - 1, +m[3])).setNumberFormat('dd-mmm-yy'); } return; }
+      if (k === 'rm') { sh.getRange(n, col).setValue(v.slice(0, 500)); return; }
+      if (v && okv[k] && okv[k].indexOf(v) < 0) throw new Error('"' + v + '" is not an allowed value.');
+      sh.getRange(n, col).setValue(v);
+    });
+    sh.getRange(n, cfg.extra + 1, 1, 2).setValues([[me.name, new Date()]]); sh.getRange(n, cfg.extra + 2).setNumberFormat('dd-mmm-yy hh:mm');
+    SpreadsheetApp.flush();
+    CacheService.getScriptCache().remove('alerts');
+    var fresh = compBuild_(r, key);
+    return compQuery_(me, r, fresh);
+  } finally { lock.releaseLock(); }
+}
+function compAlerts_(add, data, now, regId) {
+  var today = misDay_(now), DAY = 864e5, ago = function (d) { var x = today - d; return x <= 0 ? 'today' : x === 1 ? 'yesterday' : x + ' days ago'; };
+  var all = data.inc.map(function (x) { return { s: 'Incoming', x: x }; }).concat(data.dsp.map(function (x) { return { s: 'Dispatch', x: x }; }));
+  var fresh = all.filter(function (e) { return e.x.ft > now - DAY; }).sort(function (a, b) { return b.x.ft - a.x.ft; });
+  if (fresh.length) add('info', 'Quality & compliance', 'comp_new_' + fresh[0].x.ft, fresh.length + ' new ' + (fresh.length === 1 ? 'entry' : 'entries') + ' in Compliance Tracker', 'Last 24 hours · open to review', regId, fresh.map(function (e) { return [e.x.p, e.s + ' · ' + e.x.u + ' · ' + e.x.i, e.x.ft]; }));
+  var ip = data.dsp.filter(function (x) { return norm_(x.if) === 'pending' && x.d && x.d < today - 1; }).sort(function (a, b) { return a.d - b.d; });
+  if (ip.length) add('warning', 'Quality & compliance', 'comp_ip', ip.length + (ip.length === 1 ? ' dispatch' : ' dispatches') + ' waiting for in-process form check', 'Compliance Tracker · mark On Time / Late / Not Filled', regId, ip.map(function (x) { return [x.p, x.i + ' · dispatched ' + ago(x.d), x.ft]; }));
+  var tp = data.inc.filter(function (x) { return norm_(x.tf) === 'pending' && x.d && x.d < today - (data.set.gtest || 0); }).sort(function (a, b) { return a.d - b.d; });
+  if (tp.length) add('warning', 'Quality & compliance', 'comp_test', tp.length + (tp.length === 1 ? ' lot' : ' lots') + ' waiting for test result', 'Compliance Tracker · beyond ' + (data.set.gtest || 0) + '-day testing grace', regId, tp.map(function (x) { return [x.p + ' · ' + x.c, x.i + ' · received ' + ago(x.d), x.ft]; }));
 }
