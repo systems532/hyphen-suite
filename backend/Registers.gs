@@ -321,13 +321,14 @@ function attendBuild_(r, key) {
   };
   var day = function (o, k) { var j = o._h.indexOf(k), x = j >= 0 ? o._v[j] : ''; return x instanceof Date ? Utilities.formatDate(x, TZ, 'yyyy-MM-dd') : String(o[k] || '').slice(0, 10); };
   var hm = function (s) { var m = String(s || '').match(/(\d{1,2}):(\d{2})(?::\d{2})?\s*(AM|PM)?/i); if (!m) return ''; var h = +m[1]; if (m[3]) { if (/pm/i.test(m[3]) && h < 12) h += 12; if (/am/i.test(m[3]) && h === 12) h = 0; } return (h < 10 ? '0' : '') + h + ':' + m[2]; };
+  // Times are read from the raw cell value: the OutTime column is formatted as a date only, so its display text has no time.
+  var tm = function (o, k) { var j = o._h.indexOf(k), x = j >= 0 ? o._v[j] : ''; if (x instanceof Date) return Utilities.formatDate(x, TZ, 'HH:mm'); return hm(o[k]); };
   var pid = function (u) { var ids = driveIds_(u); if (ids[0]) pids[ids[0]] = 1; return ids[0] || ''; };
   var emps = tab('Employees').filter(function (e) { return e.EmpID; }).map(function (e) {
     return { id: e.EmpID, name: String(e.Name).trim(), active: !/^n/i.test(e.Active), shift: [e.ShiftStart, e.ShiftEnd].filter(String).join('–'), off: String(e.WeeklyOff || '').trim(), type: e.StaffType || '', face: pid(e.FacePhoto), faceOn: !!e.FaceRegisteredOn };
   });
   var att = tab('Attendance').filter(function (a) { return a.EmpID; }).map(function (a) {
-    var hasOut = String(a.OutTime || '').trim() !== '' && /:\d{2}/.test(String(a.OutTime));
-    return { d: day(a, 'Date'), id: a.EmpID, name: String(a.Name).trim(), st: a.Status, in: hm(a.InTime), out: hasOut ? hm(a.OutTime) : '', ip: pid(a.InPhoto), op: pid(a.OutPhoto),
+    return { d: day(a, 'Date'), id: a.EmpID, name: String(a.Name).trim(), st: a.Status, in: tm(a, 'InTime'), out: tm(a, 'OutTime'), ip: pid(a.InPhoto), op: pid(a.OutPhoto),
       isite: a.InSite, ifence: a.InFence, idist: a.InDistanceM, imap: a.InMap, osite: a.OutSite, ofence: a.OutFence, omap: a.OutMap,
       wm: Number(a.WorkedMin) || 0, late: Number(a.LateMin) || 0, early: Number(a.EarlyExitMin) || 0, ot: Number(a.OvertimeMin) || 0, shift: a.ShiftUsed, flags: a.Flags, note: a.Note, iface: a.InFace, oface: a.OutFace };
   });
