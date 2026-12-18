@@ -43,14 +43,16 @@ function regData_(r, fresh) {
     if (hit) {
       // Cheap change check (at most once a minute): reload only if the sheet was edited after our copy.
       if (Date.now() - hit.at < 120000 || c.get('chk_' + r.id)) return hit;
+      if (r.kind === 'mis') { if (Date.now() - hit.at < 900000) return hit; } else {
       var lu = 0; try { lu = DriveApp.getFileById(r.sheetId).getLastUpdated().getTime(); } catch (e) {}
       c.put('chk_' + r.id, '1', 60);
-      if (lu && lu <= hit.at) return hit;
+      if (lu && lu <= hit.at) return hit; }
     }
   }
   if (r.kind === 'fms') return fmsBuild_(r, key);
   if (r.kind === 'score') return scoreBuild_(r, key);
   if (r.kind === 'attend') return attendBuild_(r, key);
+  if (r.kind === 'mis') return misBuild_(r, key);
   var ss = SpreadsheetApp.openById(r.sheetId), sh = ss.getSheetByName(r.tab), form = '';
   try { var fu = ss.getFormUrl(), fm = fu && fu.match(/\/forms\/d\/([-\w]+)/); if (fm) form = 'https://docs.google.com/forms/d/' + fm[1] + '/viewform'; } catch (e) {}
   var v = sh.getDataRange().getValues(), d = sh.getDataRange().getDisplayValues();
@@ -96,6 +98,7 @@ function regQuery_(me, q) {
   var r = regFor_(me, q.id), data = regData_(r, !!q.fresh && !q.offset), rows = data.rows;
   if (r.kind === 'score') return scoreQuery_(me, r, data, q);
   if (r.kind === 'attend') return attendQuery_(me, r, data, q);
+  if (r.kind === 'mis') return { ok: true, kind: 'mis', reg: { id: r.id, title: r.title }, srcs: data.srcs.map(function (x) { var y = JSON.parse(JSON.stringify(x)); if (me.role !== 'admin') y.url = ''; return y; }), who: data.who, ev: data.ev, today: misDay_(Date.now()), at: data.at };
   if (r.kind === 'fms') return { ok: true, kind: 'fms', reg: { id: r.id, title: r.title, titleField: r.titleField, subtitleField: r.subtitleField, keyFields: list_(r.keyFields), qtyField: r.qtyField, dueField: r.statusField, sheetUrl: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '' }, form: data.form || '', key: data.key, steps: data.steps, orders: data.orders, stats: { total: data.orders.length }, rows: [], at: data.at };
   var tz = TZ, today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd'), now = Date.now();
   var facetNames = list_(r.filters), flagH = Number(r.flagHours || 0);
@@ -470,4 +473,88 @@ function alerts_(me, fresh) {
   var res = { ok: true, alerts: out, at: now };
   try { c.put('alerts', JSON.stringify(res), 300); } catch (e) {}
   return res;
+}
+
+/* =====================================================================
+ * Weekly MIS / delegation reports (kind 'mis'). opts.sources lists the
+ * sheets to read; each one becomes tasks with a planned day and a result:
+ * 0 on time, 1 late, 2 pending (due, not done), 3 not done, 4 upcoming.
+ * ===================================================================== */
+var MON_ = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+function misMs_(v) {
+  if (v instanceof Date) return v.getTime();
+  var s = String(v || '').trim(); if (!s) return 0;
+  var m = s.match(/^(\d{1,2})[\-\s]([A-Za-z]{3})[a-z]*[\-\s](\d{2,4})(?:\s+(\d{1,2}):(\d{2}))?/);
+  if (m && MON_[m[2].toLowerCase()] != null) { var y = +m[3]; if (y < 100) y += 2000; return new Date(y, MON_[m[2].toLowerCase()], +m[1], +(m[4] || 0), +(m[5] || 0)).getTime(); }
+  return tsOf_(s);
+}
+function misDay_(ms) { return Math.floor((ms + 19800000) / 864e5); }
+function misVals_(ss, name) { var sh = ss.getSheetByName(name); if (!sh || sh.getLastRow() < 1) return []; var rg = sh.getRange(1, 1, sh.getLastRow(), Math.min(sh.getLastColumn(), 40)); return { v: rg.getValues(), d: rg.getDisplayValues() }; }
+function misCol_(head, names) { var h = head.map(norm_); for (var i = 0; i < names.length; i++) { var k = h.indexOf(norm_(names[i])); if (k >= 0) return k; } for (var j = 0; j < names.length; j++) for (var c = 0; c < h.length; c++) if (h[c].indexOf(norm_(names[j])) === 0) return c; return -1; }
+function misBuild_(r, key) {
+  var o = scoreOpts_(r), srcs = o.sources || [], who = [], wi = {}, ev = [], out = [], now = Date.now(), today = misDay_(now);
+  var W = function (n) { n = String(n || '').replace(/\s*-\s*\d{6,}\s*$/, '').replace(/\s+/g, ' ').trim() || 'Unassigned'; var k = n.toLowerCase(); if (wi[k] == null) { wi[k] = who.length; who.push(n); } return wi[k]; };
+  var res = function (plan, act, pend) { if (act) return act <= plan ? 0 : 1; return pend ? 2 : 4; };
+  srcs.forEach(function (s, si) {
+    var info = { id: s.id || ('s' + si), title: s.title, type: s.type, url: 'https://docs.google.com/spreadsheets/d/' + s.sheet + '/edit', labels: s.labels || null, dept: {}, doers: [] };
+    try {
+      var ss = SpreadsheetApp.openById(s.sheet);
+      var add = function (w, plan, st, label, extra) { if (!plan) return; ev.push([si, w, misDay_(plan), st, String(label || '').replace(/\s+/g, ' ').trim().slice(0, 110), extra || '']); };
+      if (s.type === 'checklist') {
+        var t = misVals_(ss, s.tab || 'Master'), h = t.d[0] || [], c = { n: misCol_(h, ['Name']), dp: misCol_(h, ['Department']), id: misCol_(h, ['Task ID']), t: misCol_(h, ['Task']), p: misCol_(h, ['Plan']), a: misCol_(h, ['Actual']) };
+        for (var i = 1; i < t.v.length; i++) {
+          var row = t.v[i]; if (!String(row[c.n] || '').trim()) continue;
+          var p = misMs_(row[c.p]), a = misMs_(row[c.a]); if (!p) continue;
+          var w = W(row[c.n]); if (c.dp >= 0 && t.d[i][c.dp]) info.dept[w] = t.d[i][c.dp];
+          var pd = misDay_(p), ad = a ? misDay_(a) : 0;
+          ev.push([si, w, pd, ad ? (ad <= pd ? 0 : 1) : (pd <= today ? 2 : 4), String(t.d[i][c.t]).trim().slice(0, 110), ad ? ad - pd : (pd <= today ? today - pd : 0)]);
+        }
+      } else if (s.type === 'fms') {
+        var sm = misVals_(ss, 'MIS Summary Sheet'), steps = [];
+        for (var k = 1; k < sm.d.length; k++) if (norm_(sm.d[k - 1][0]) === 'task/system' && String(sm.d[k][0]).trim()) steps.push(String(sm.d[k][0]).trim());
+        var f = misVals_(ss, 'Feeder Sheet'), fh = f.d[0] || [], pairs = [];
+        for (var q = 0; q < fh.length; q++) if (norm_(fh[q]) === 'planned' && norm_(fh[q + 1]) === 'actual') pairs.push(q);
+        pairs.forEach(function (pc, n) {
+          var name = steps[n] || ('Step ' + (n + 1)), m2 = name.match(/^(.*?)\s*-\s*([A-Z][A-Za-z ]{1,25})$/), w = W(m2 ? m2[1] : name);
+          if (m2) info.dept[w] = m2[2].trim();
+          for (var i2 = 1; i2 < f.v.length; i2++) {
+            var p2 = misMs_(f.v[i2][pc]); if (!p2) continue; var a2 = misMs_(f.v[i2][pc + 1]);
+            ev.push([si, w, misDay_(p2), res(p2, a2, p2 <= now), 'Row ' + (i2 + 1) + ' · planned ' + f.d[i2][pc] + (a2 ? ' · done ' + f.d[i2][pc + 1] : ''), a2 ? Math.max(0, Math.round((a2 - p2) / 864e5)) : (p2 <= now ? Math.round((now - p2) / 864e5) : 0)]);
+          }
+        });
+      } else if (s.type === 'compliance') {
+        var sum = misVals_(ss, 'Summary'), doer = {};
+        (sum.d || []).forEach(function (x) { var k0 = norm_(x[0]); if (/on time\?$/.test(k0) && x[1]) doer[k0.split(' ')[0]] = String(x[1]).trim(); });
+        var MAP = { 'on time': 0, 'late': 1, 'pending': 2, 'not done': 3, 'not filled': 3 };
+        var sec = function (tab, dateCol, finals, lab) {
+          var t2 = misVals_(ss, tab); if (!t2.d || !t2.d.length) return; var h2 = t2.d[0], dc = misCol_(h2, [dateCol]);
+          var lc = lab.map(function (x) { return misCol_(h2, [x]); });
+          finals.forEach(function (fn) {
+            var fc = misCol_(h2, [fn[0]]); if (fc < 0) return; var w = W(fn[1]); if (doer[fn[2]]) info.dept[w] = doer[fn[2]];
+            for (var i3 = 1; i3 < t2.v.length; i3++) {
+              var stv = MAP[norm_(t2.d[i3][fc])]; if (stv == null) continue; var p3 = misMs_(t2.v[i3][dc]); if (!p3) continue;
+              ev.push([si, w, misDay_(p3), stv, lc.map(function (x) { return x >= 0 ? String(t2.d[i3][x]).trim() : ''; }).filter(String).join(' · ').slice(0, 110), '']);
+            }
+          });
+        };
+        sec('Incoming_Report', 'Invoice Date', [['FORM FINAL', 'Incoming form', 'incoming'], ['TEST FINAL', 'Raw material testing', 'testing']], ['Vendor', 'Invoice No', 'Category']);
+        sec('Dispatch_Report', 'Dispatch Date', [['DISPATCH FINAL', 'Dispatch form', 'dispatch'], ['IN-PROCESS FINAL', 'In-process form', 'in-process']], ['Party', 'Invoice/Challan', 'Product']);
+      } else if (s.type === 'deleg') {
+        var dl = misVals_(ss, 'Doer List');
+        for (var i4 = 1; i4 < (dl.d || []).length; i4++) if (String(dl.d[i4][0]).trim()) info.doers.push(W(dl.d[i4][0]));
+        var mt = misVals_(ss, 'Master'), h4 = mt.d[0] || [], c4 = { n: misCol_(h4, ['Name']), t: misCol_(h4, ['Task']), f: misCol_(h4, ['First Date']), l: misCol_(h4, ['Latest Revision']), rv: misCol_(h4, ['Total Revisions']), s: misCol_(h4, ['Status']) };
+        for (var i5 = 1; i5 < mt.v.length; i5++) {
+          var x5 = mt.d[i5]; if (!String(x5[c4.t] || '').trim()) continue;
+          var p5 = misMs_(mt.v[i5][c4.f]); if (!p5) continue;
+          var rv = parseInt(x5[c4.rv], 10) || 0, stt = norm_(x5[c4.s]), d5 = misDay_(p5), l5 = misMs_(mt.v[i5][c4.l]);
+          var code = /complete|done/.test(stt) ? (rv ? 1 : 0) : (d5 <= today ? 2 : 4);
+          ev.push([si, W(x5[c4.n]), d5, code, String(x5[c4.t]).trim().slice(0, 110), (rv ? rv + ' revision' + (rv > 1 ? 's' : '') : '') + (/shift/.test(stt) ? (rv ? ' · ' : '') + 'Week shifted' : '') + (l5 && misDay_(l5) !== d5 ? ' · latest ' + x5[c4.l] : '')]);
+        }
+      }
+    } catch (e) { info.err = String(e.message || e); }
+    out.push(info);
+  });
+  var data = { kind: 'mis', srcs: out, who: who, ev: ev, rows: [], at: now };
+  bigPut_(key, data, REG_TTL);
+  return data;
 }
