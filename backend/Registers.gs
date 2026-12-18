@@ -698,12 +698,14 @@ var PO_S_ = [
   ['disp', 'Material dispatched', 'Rajesh', 'veh', 1, 'Dispatch']
 ];
 var PO_Q_ = ['made', 'passed', 'di', 'sent']; // quantity movements: produced, inspection passed, DI quantity, dispatched
+var PO_SH_ = {};
 function poSheet_(ss, name) {
+  var mk = ss.getId() + '|' + name; if (PO_SH_[mk]) return PO_SH_[mk];
   var head = PO_T_[name], sh = ss.getSheetByName(name);
-  if (!sh) { sh = ss.insertSheet(name); }
-  var w = Math.max(sh.getLastColumn(), 1), h = sh.getRange(1, 1, 1, head.length).getDisplayValues()[0];
+  if (!sh) { try { sh = ss.insertSheet(name); } catch (e) { SpreadsheetApp.flush(); sh = ss.getSheetByName(name); if (!sh) throw e; } }
+  var h = sh.getRange(1, 1, 1, head.length).getDisplayValues()[0];
   if (h.join('|') !== head.join('|')) { sh.getRange(1, 1, 1, head.length).setValues([head]).setFontWeight('bold').setBackground('#dbeafe'); sh.setFrozenRows(1); }
-  return sh;
+  PO_SH_[mk] = sh; return sh;
 }
 function poRows_(ss, name) {
   var sh = poSheet_(ss, name), head = PO_T_[name], n = sh.getLastRow() - 1; if (n < 1) return [];
@@ -749,7 +751,8 @@ function poPlan_(po, stages, st) {
   st.forEach(function (x) { if (x.po === po.id) map[x.k] = x; });
   stages.forEach(function (s) {
     var m = map[s.k] || {}, na = !!m.na || (s.k === 'bg' && !po.bg), base = s.base === 'receipt' ? (po.rd || po.pd) : s.base === 'due' ? po.due : (out[s.base] && (out[s.base].d || (out[s.base].na ? out[s.base].p : 0)));
-    out[s.k] = { p: base ? base + s.off : 0, d: m.d || 0, na: na, who: m.who || s.who };
+    var pd = base ? base + s.off : 0; if (pd && s.base === 'due' && (po.rd || po.pd)) pd = Math.max(pd, (po.rd || po.pd) + 1);
+    out[s.k] = { p: pd, d: m.d || 0, na: na, who: m.who || s.who };
   });
   return out;
 }
@@ -777,7 +780,7 @@ function poSave_(me, q) {
   try {
     var ss = SpreadsheetApp.openById(r.sheetId), key = 'reg_' + r.id, now = new Date(), op = q.op, f = q.f || {}, msg = '';
     var put = function (name, match, obj) { // update the row where match(rowObj) or append
-      var sh = poSheet_(ss, name), head = PO_T_[name], rows = poRows_(ss, name), hit = match ? rows.filter(match)[0] : null;
+      var sh = poSheet_(ss, name), head = PO_T_[name], hit = match ? poRows_(ss, name).filter(match)[0] : null;
       var cur = hit ? sh.getRange(hit._r, 1, 1, head.length).getValues()[0] : head.map(function () { return ''; });
       var row = head.map(function (k, i) { return obj.hasOwnProperty(k) ? obj[k] : cur[i]; });
       if (hit) sh.getRange(hit._r, 1, 1, head.length).setValues([row]); else sh.appendRow(row);
