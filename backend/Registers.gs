@@ -543,12 +543,19 @@ function misBuild_(r, key) {
         var dl = misVals_(ss, 'Doer List');
         for (var i4 = 1; i4 < (dl.d || []).length; i4++) if (String(dl.d[i4][0]).trim()) info.doers.push(W(dl.d[i4][0]));
         var mt = misVals_(ss, 'Master'), h4 = mt.d[0] || [], c4 = { n: misCol_(h4, ['Name']), t: misCol_(h4, ['Task']), f: misCol_(h4, ['First Date']), l: misCol_(h4, ['Latest Revision']), rv: misCol_(h4, ['Total Revisions']), s: misCol_(h4, ['Status']) };
+        var nxt = {};
+        for (var k5 = 1; k5 < mt.v.length; k5++) { var y5 = mt.d[k5]; if (!String(y5[c4.t] || '').trim()) continue; var key5 = norm_(y5[c4.n]) + '|' + norm_(y5[c4.t]); (nxt[key5] = nxt[key5] || []).push({ d: misDay_(misMs_(mt.v[k5][c4.f])), s: norm_(y5[c4.s]), f: y5[c4.f] }); }
         for (var i5 = 1; i5 < mt.v.length; i5++) {
           var x5 = mt.d[i5]; if (!String(x5[c4.t] || '').trim()) continue;
           var p5 = misMs_(mt.v[i5][c4.f]); if (!p5) continue;
           var rv = parseInt(x5[c4.rv], 10) || 0, stt = norm_(x5[c4.s]), d5 = misDay_(p5), l5 = misMs_(mt.v[i5][c4.l]);
-          var code = /complete|done/.test(stt) ? (rv ? 1 : 0) : (d5 <= today ? 2 : 4);
-          ev.push([si, W(x5[c4.n]), d5, code, String(x5[c4.t]).trim().slice(0, 110), (rv ? rv + ' revision' + (rv > 1 ? 's' : '') : '') + (/shift/.test(stt) ? (rv ? ' · ' : '') + 'Week shifted' : '') + (l5 && misDay_(l5) !== d5 ? ' · latest ' + x5[c4.l] : '')]);
+          var shifted = /shift/.test(stt), code = /complete|done/.test(stt) ? (rv ? 1 : 0) : shifted ? 5 : (d5 <= today ? 2 : 4), note = '';
+          if (shifted) {
+            var later = (nxt[norm_(x5[c4.n]) + '|' + norm_(x5[c4.t])] || []).filter(function (o) { return o.d > d5; }).sort(function (p, q) { return p.d - q.d; });
+            var fin = later.filter(function (o) { return /complete|done/.test(o.s); })[0];
+            note = 'Moved to next week' + (later[0] ? ' (' + later[0].f + ')' : '') + (fin ? ' · completed ' + fin.f : later.length ? ' · still open' : '');
+          } else note = (rv ? rv + ' revision' + (rv > 1 ? 's' : '') : '') + (l5 && misDay_(l5) !== d5 ? (rv ? ' · ' : '') + 'latest date ' + x5[c4.l] : '');
+          ev.push([si, W(x5[c4.n]), d5, code, String(x5[c4.t]).trim().slice(0, 110), note]);
         }
       }
     } catch (e) { info.err = String(e.message || e); }
