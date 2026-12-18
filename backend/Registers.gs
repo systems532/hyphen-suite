@@ -43,7 +43,7 @@ function regData_(r, fresh) {
     if (hit) {
       // Cheap change check (at most once a minute): reload only if the sheet was edited after our copy.
       if (Date.now() - hit.at < 120000 || c.get('chk_' + r.id)) return hit;
-      if (r.kind === 'mis') { if (Date.now() - hit.at < 900000) return hit; } else if (r.kind === 'comply') { if (Date.now() - hit.at < 180000) return hit; } else {
+      if (r.kind === 'mis') { if (Date.now() - hit.at < 900000) return hit; } else if (r.kind === 'comply' || r.kind === 'po') { if (Date.now() - hit.at < 180000) return hit; } else {
       var lu = 0; try { lu = DriveApp.getFileById(r.sheetId).getLastUpdated().getTime(); } catch (e) {}
       c.put('chk_' + r.id, '1', 60);
       if (lu && lu <= hit.at) return hit; }
@@ -54,6 +54,7 @@ function regData_(r, fresh) {
   if (r.kind === 'attend') return attendBuild_(r, key);
   if (r.kind === 'mis') return misBuild_(r, key);
   if (r.kind === 'comply') return compBuild_(r, key);
+  if (r.kind === 'po') return poBuild_(r, key);
   var ss = SpreadsheetApp.openById(r.sheetId), sh = ss.getSheetByName(r.tab), form = '';
   try { var fu = ss.getFormUrl(), fm = fu && fu.match(/\/forms\/d\/([-\w]+)/); if (fm) form = 'https://docs.google.com/forms/d/' + fm[1] + '/viewform'; } catch (e) {}
   var v = sh.getDataRange().getValues(), d = sh.getDataRange().getDisplayValues();
@@ -100,6 +101,7 @@ function regQuery_(me, q) {
   if (r.kind === 'score') return scoreQuery_(me, r, data, q);
   if (r.kind === 'attend') return attendQuery_(me, r, data, q);
   if (r.kind === 'comply') return compQuery_(me, r, data);
+  if (r.kind === 'po') return poQuery_(me, r, data);
   if (r.kind === 'mis') return { ok: true, kind: 'mis', reg: { id: r.id, title: r.title }, srcs: data.srcs.map(function (x) { var y = JSON.parse(JSON.stringify(x)); if (me.role !== 'admin') y.url = ''; return y; }), who: data.who, ev: data.ev, today: misDay_(Date.now()), at: data.at };
   if (r.kind === 'fms') return { ok: true, kind: 'fms', reg: { id: r.id, title: r.title, titleField: r.titleField, subtitleField: r.subtitleField, keyFields: list_(r.keyFields), qtyField: r.qtyField, dueField: r.statusField, sheetUrl: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '' }, form: data.form || '', key: data.key, steps: data.steps, orders: data.orders, stats: { total: data.orders.length }, rows: [], at: data.at };
   var tz = TZ, today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd'), now = Date.now();
@@ -472,6 +474,8 @@ function alerts_(me, fresh) {
 
   // 6. Compliance Tracker: new entries and items waiting for a check.
   Object.keys(regs).forEach(function (id) { if (regs[id].kind === 'comply') safe(regs[id].title, function () { compAlerts_(add, data(id), now, id); }); });
+  // 7. PO Tracker: overdue steps, deliveries due, BG expiry, new POs.
+  Object.keys(regs).forEach(function (id) { if (regs[id].kind === 'po') safe(regs[id].title, function () { poAlerts_(add, data(id), now, id); }); });
 
   var rank = { critical: 0, warning: 1, info: 2 };
   out.sort(function (a, b) { return rank[a.sev] - rank[b.sev]; });
@@ -660,4 +664,191 @@ function compAlerts_(add, data, now, regId) {
   if (ip.length) add('warning', 'Quality & compliance', 'comp_ip', ip.length + (ip.length === 1 ? ' dispatch' : ' dispatches') + ' waiting for in-process form check', 'Compliance Tracker · mark On Time / Late / Not Filled', regId, ip.map(function (x) { return [x.p, x.i + ' · dispatched ' + ago(x.d), x.ft]; }));
   var tp = data.inc.filter(function (x) { return norm_(x.tf) === 'pending' && x.d && x.d < today - (data.set.gtest || 0); }).sort(function (a, b) { return a.d - b.d; });
   if (tp.length) add('warning', 'Quality & compliance', 'comp_test', tp.length + (tp.length === 1 ? ' lot' : ' lots') + ' waiting for test result', 'Compliance Tracker · beyond ' + (data.set.gtest || 0) + '-day testing grace', regId, tp.map(function (x) { return [x.p + ' · ' + x.c, x.i + ' · received ' + ago(x.d), x.ft]; }));
+}
+
+/* =====================================================================
+ * PO Tracker (kind 'po'): customer purchase orders from receipt to
+ * dispatch. Data lives in clean PO_* tabs of the register's sheet:
+ * PO_List, PO_Items, PO_Stages, PO_Qty, PO_BG, PO_Log.
+ * Stages follow the order-to-dispatch flow chart; planned dates are
+ * worked out from the previous step, the receipt date or the due date.
+ * ===================================================================== */
+var PO_T_ = {
+  PO_List: ['id', 'poNo', 'customer', 'poDate', 'receiptDate', 'deliveryDue', 'value', 'responsible', 'custRef', 'project', 'paymentTerms', 'inspectionAgency', 'location', 'bgRequired', 'ldClause', 'status', 'remarks', 'fileUrl', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'],
+  PO_Items: ['id', 'poId', 'itemNo', 'description', 'unit', 'qty', 'rate', 'remarks'],
+  PO_Stages: ['poId', 'stage', 'done', 'na', 'owner', 'remarks', 'by', 'at'],
+  PO_Qty: ['id', 'poId', 'itemId', 'type', 'date', 'qty', 'ref', 'extra', 'by', 'at'],
+  PO_BG: ['id', 'poId', 'type', 'bgNo', 'bank', 'value', 'issueDate', 'expiryDate', 'claimExpiry', 'status', 'remarks', 'by', 'at'],
+  PO_Log: ['at', 'user', 'poId', 'poNo', 'action']
+};
+// k, label, default owner, base ('receipt' | 'due' | stage key), offset days, group
+var PO_S_ = [
+  ['check', 'PO checked & compared with tender / GTP', 'Jonny', 'receipt', 2, 'Order'],
+  ['accept', 'PO accepted (corrections closed)', 'Jonny', 'check', 2, 'Order'],
+  ['bg', 'Bank guarantee submitted', 'Rupesh', 'accept', 15, 'Order'],
+  ['fg', 'Finished goods / raw material checked', 'Rajesh', 'due', -30, 'Production'],
+  ['rm', 'Raw material indent placed', 'Rajesh', 'fg', 2, 'Production'],
+  ['plan', 'Production planned', 'Rajesh', 'fg', 1, 'Production'],
+  ['made', 'Production complete', 'Rajesh', 'due', -15, 'Production'],
+  ['call', 'Inspection call raised', 'Manveer', 'due', -12, 'Inspection'],
+  ['insp', 'Inspection done', 'Manveer', 'call', 10, 'Inspection'],
+  ['direq', 'Dispatch instruction requested', 'Manveer', 'insp', 1, 'Dispatch'],
+  ['di', 'DI received', 'Manveer', 'direq', 3, 'Dispatch'],
+  ['veh', 'Vehicle booked', 'Rajesh', 'di', 2, 'Dispatch'],
+  ['disp', 'Material dispatched', 'Rajesh', 'veh', 1, 'Dispatch']
+];
+var PO_Q_ = ['made', 'passed', 'di', 'sent']; // quantity movements: produced, inspection passed, DI quantity, dispatched
+function poSheet_(ss, name) {
+  var head = PO_T_[name], sh = ss.getSheetByName(name);
+  if (!sh) { sh = ss.insertSheet(name); }
+  var w = Math.max(sh.getLastColumn(), 1), h = sh.getRange(1, 1, 1, head.length).getDisplayValues()[0];
+  if (h.join('|') !== head.join('|')) { sh.getRange(1, 1, 1, head.length).setValues([head]).setFontWeight('bold').setBackground('#dbeafe'); sh.setFrozenRows(1); }
+  return sh;
+}
+function poRows_(ss, name) {
+  var sh = poSheet_(ss, name), head = PO_T_[name], n = sh.getLastRow() - 1; if (n < 1) return [];
+  var v = sh.getRange(2, 1, n, head.length).getValues(), out = [];
+  v.forEach(function (r, i) {
+    if (r.join('') === '') return; var o = { _r: i + 2 };
+    head.forEach(function (k, j) { var x = r[j]; o[k] = x instanceof Date ? (/At$|^at$/.test(k) ? x.getTime() : misDay_(x.getTime())) : x; });
+    out.push(o);
+  });
+  return out;
+}
+function poDay_(v) { if (v === '' || v == null) return 0; if (typeof v === 'number') return v; var m = String(v).match(/^(\d{4})-(\d{2})-(\d{2})$/); if (m) return misDay_(new Date(+m[1], +m[2] - 1, +m[3]).getTime()); var t = misMs_(v); return t ? misDay_(t) : 0; }
+function poDate_(d) { if (!d) return ''; var x = new Date(d * 864e5); return new Date(x.getUTCFullYear(), x.getUTCMonth(), x.getUTCDate()); }
+function poBuild_(r, key) {
+  var o = scoreOpts_(r), ss = SpreadsheetApp.openById(r.sheetId), now = Date.now();
+  var L = poRows_(ss, 'PO_List'), I = poRows_(ss, 'PO_Items'), S = poRows_(ss, 'PO_Stages'), Q = poRows_(ss, 'PO_Qty'), B = poRows_(ss, 'PO_BG');
+  var lg = poSheet_(ss, 'PO_Log'), ln = lg.getLastRow() - 1, log = [];
+  if (ln > 0) { var lv = lg.getRange(Math.max(2, ln - 298), 1, Math.min(ln, 299), 5).getValues(); lv.forEach(function (x) { if (x[0]) log.push([x[0] instanceof Date ? x[0].getTime() : misMs_(x[0]), String(x[1]), String(x[2]), String(x[3]), String(x[4])]); }); }
+  var owners = o.owners || {};
+  var data = {
+    kind: 'po', at: now, rows: [],
+    stages: PO_S_.map(function (s) { return { k: s[0], l: s[1], who: owners[s[0]] || s[2], base: s[3], off: s[4], g: s[5] }; }),
+    po: L.map(function (x) { return { id: String(x.id), no: String(x.poNo), cu: String(x.customer), pd: poDay_(x.poDate), rd: poDay_(x.receiptDate), due: poDay_(x.deliveryDue), val: Number(x.value) || 0, resp: String(x.responsible), ref: String(x.custRef), prj: String(x.project), pay: String(x.paymentTerms), ag: String(x.inspectionAgency), loc: String(x.location), bg: /^y/i.test(String(x.bgRequired)), ld: String(x.ldClause), st: String(x.status || 'Open'), rm: String(x.remarks), file: String(x.fileUrl), ca: Number(x.createdAt) || 0, cb: String(x.createdBy), ua: Number(x.updatedAt) || 0, ub: String(x.updatedBy) }; }),
+    items: I.map(function (x) { return { id: String(x.id), po: String(x.poId), no: String(x.itemNo), d: String(x.description), u: String(x.unit || 'Mtr'), q: Number(x.qty) || 0, rate: Number(x.rate) || 0, rm: String(x.remarks) }; }),
+    st: S.map(function (x) { return { po: String(x.poId), k: String(x.stage), d: poDay_(x.done), na: /^y|true/i.test(String(x.na)), who: String(x.owner), rm: String(x.remarks), by: String(x.by), at: Number(x.at) || 0 }; }),
+    qty: Q.map(function (x) { return { id: String(x.id), po: String(x.poId), it: String(x.itemId), t: String(x.type), d: poDay_(x.date), q: Number(x.qty) || 0, ref: String(x.ref), ex: String(x.extra), by: String(x.by), at: Number(x.at) || 0 }; }),
+    bgs: B.map(function (x) { return { id: String(x.id), po: String(x.poId), t: String(x.type), no: String(x.bgNo), bank: String(x.bank), val: Number(x.value) || 0, iss: poDay_(x.issueDate), exp: poDay_(x.expiryDate), cl: poDay_(x.claimExpiry), st: String(x.status || 'Active'), rm: String(x.remarks) }; }),
+    log: log.reverse()
+  };
+  bigPut_(key, data, REG_TTL);
+  return data;
+}
+function poQuery_(me, r, data) {
+  var out = JSON.parse(JSON.stringify(data)); delete out.rows;
+  out.ok = true; out.reg = { id: r.id, title: r.title }; out.today = misDay_(Date.now()); out.me = me.name;
+  out.admin = me.role === 'admin'; out.sheetUrl = me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '';
+  out.people = rows_('Users').filter(function (u) { return truthy_(u.active) && u.name; }).map(function (u) { return String(u.name); }).sort();
+  return out;
+}
+/** Planned day for each stage of one PO: {k: {p: plannedDay, d: doneDay, na: bool}} */
+function poPlan_(po, stages, st) {
+  var map = {}, out = {};
+  st.forEach(function (x) { if (x.po === po.id) map[x.k] = x; });
+  stages.forEach(function (s) {
+    var m = map[s.k] || {}, na = !!m.na || (s.k === 'bg' && !po.bg), base = s.base === 'receipt' ? (po.rd || po.pd) : s.base === 'due' ? po.due : (out[s.base] && (out[s.base].d || (out[s.base].na ? out[s.base].p : 0)));
+    out[s.k] = { p: base ? base + s.off : 0, d: m.d || 0, na: na, who: m.who || s.who };
+  });
+  return out;
+}
+function poAlerts_(add, data, now, regId) {
+  var today = misDay_(now), open = data.po.filter(function (p) { return !/cancel|closed|complete|hold/i.test(p.st); });
+  var late = [], soon = [], over = [];
+  open.forEach(function (p) {
+    var pl = poPlan_(p, data.stages, data.st), sent = 0, ord = 0;
+    data.items.forEach(function (i) { if (i.po === p.id) ord += i.q; }); data.qty.forEach(function (q) { if (q.po === p.id && q.t === 'sent') sent += q.q; });
+    data.stages.forEach(function (s) { var x = pl[s.k]; if (!x.d && !x.na && x.p && x.p < today) late.push([p.no + ' · ' + p.cu, s.l + ' · ' + x.who + ' · ' + (today - x.p) + ' d late', 0, today - x.p]); });
+    if (p.due && (!ord || sent < ord)) { if (p.due < today) over.push([p.no + ' · ' + p.cu, 'Delivery was due ' + dayN_(p.due) + ' · ' + (ord ? Math.round(sent / ord * 100) + '% dispatched' : 'no items'), 0]); else if (p.due <= today + 7) soon.push([p.no + ' · ' + p.cu, 'Delivery due ' + dayN_(p.due) + ' · ' + (ord ? Math.round(sent / ord * 100) + '% dispatched' : 'no items'), 0]); }
+  });
+  if (over.length) add('critical', 'Orders', 'po_over', over.length + (over.length === 1 ? ' PO is' : ' POs are') + ' past the delivery date', 'PO Tracker · not fully dispatched', regId, over);
+  if (late.length) { late.sort(function (a, b) { return b[3] - a[3]; }); add(late[0][3] > 3 ? 'critical' : 'warning', 'Orders', 'po_late', late.length + (late.length === 1 ? ' PO step is' : ' PO steps are') + ' overdue', 'PO Tracker · open My tasks to mark them done', regId, late.map(function (x) { return x.slice(0, 3); })); }
+  if (soon.length) add('warning', 'Orders', 'po_soon', soon.length + (soon.length === 1 ? ' PO is' : ' POs are') + ' due for delivery in the next 7 days', 'PO Tracker', regId, soon);
+  var bg = data.bgs.filter(function (b) { return !/release|closed|return/i.test(b.st) && b.exp && b.exp <= today + 30; }).map(function (b) { var p = data.po.filter(function (x) { return x.id === b.po; })[0] || {}; return [(b.no || 'BG') + ' · ' + (p.cu || ''), (b.exp < today ? 'Expired ' : 'Expires ') + dayN_(b.exp) + ' · PO ' + (p.no || ''), 0]; });
+  if (bg.length) add('warning', 'Orders', 'po_bg', bg.length + (bg.length === 1 ? ' bank guarantee expires' : ' bank guarantees expire') + ' within 30 days', 'PO Tracker · extend or get it released', regId, bg);
+  var fresh = data.po.filter(function (p) { return p.ca > now - 864e5; });
+  if (fresh.length) add('info', 'Orders', 'po_new_' + fresh[0].ca, fresh.length + ' new PO' + (fresh.length === 1 ? '' : 's') + ' added', 'PO Tracker · last 24 hours', regId, fresh.map(function (p) { return [p.no + ' · ' + p.cu, 'Delivery due ' + (p.due ? dayN_(p.due) : '—') + ' · by ' + p.cb, p.ca]; }));
+}
+function dayN_(d) { return Utilities.formatDate(new Date(d * 864e5), 'UTC', 'd MMM'); }
+function poSave_(me, q) {
+  var r = regFor_(me, q.id); if (r.kind !== 'po') throw new Error('Not a PO tracker.');
+  var lock = LockService.getScriptLock(); lock.waitLock(20000);
+  try {
+    var ss = SpreadsheetApp.openById(r.sheetId), key = 'reg_' + r.id, now = new Date(), op = q.op, f = q.f || {}, msg = '';
+    var put = function (name, match, obj) { // update the row where match(rowObj) or append
+      var sh = poSheet_(ss, name), head = PO_T_[name], rows = poRows_(ss, name), hit = match ? rows.filter(match)[0] : null;
+      var cur = hit ? sh.getRange(hit._r, 1, 1, head.length).getValues()[0] : head.map(function () { return ''; });
+      var row = head.map(function (k, i) { return obj.hasOwnProperty(k) ? obj[k] : cur[i]; });
+      if (hit) sh.getRange(hit._r, 1, 1, head.length).setValues([row]); else sh.appendRow(row);
+      return hit ? hit._r : sh.getLastRow();
+    };
+    var txt = function (v, n) { return String(v == null ? '' : v).trim().slice(0, n || 300); };
+    var dt = function (v) { var d = poDay_(v); return d ? poDate_(d) : ''; };
+    var poOf = function (id) { return poRows_(ss, 'PO_List').filter(function (x) { return String(x.id) === String(id); })[0]; };
+    var po = q.po ? poOf(q.po) : null;
+    if (op === 'po') {
+      if (!txt(f.no) || !txt(f.cu)) throw new Error('PO number and customer are required.');
+      var dup = poRows_(ss, 'PO_List').filter(function (x) { return norm_(x.poNo) === norm_(f.no) && norm_(x.customer) === norm_(f.cu) && String(x.id) !== String(q.po || ''); })[0];
+      if (dup) throw new Error('PO ' + f.no + ' of ' + f.cu + ' already exists.');
+      var id = po ? String(po.id) : Utilities.getUuid().slice(0, 8), isNew = !po;
+      var rec = { id: id, poNo: txt(f.no, 80), customer: txt(f.cu, 120), poDate: dt(f.pd), receiptDate: dt(f.rd) || (isNew ? poDate_(misDay_(Date.now())) : ''), deliveryDue: dt(f.due), value: Number(f.val) || '', responsible: txt(f.resp, 80), custRef: txt(f.ref, 120), project: txt(f.prj, 160), paymentTerms: txt(f.pay, 200), inspectionAgency: txt(f.ag, 120), location: txt(f.loc, 160), bgRequired: f.bg ? 'Yes' : 'No', ldClause: txt(f.ld, 300), remarks: txt(f.rm, 500), fileUrl: txt(f.file, 400), updatedAt: now, updatedBy: me.name };
+      if (isNew) { rec.status = 'Open'; rec.createdAt = now; rec.createdBy = me.name; }
+      put('PO_List', isNew ? null : function (x) { return String(x.id) === id; }, rec);
+      // items: replace the PO's item list with the one sent (keeps ids so quantities stay linked)
+      if (Array.isArray(f.items)) {
+        var sh = poSheet_(ss, 'PO_Items'), keep = {}, all = poRows_(ss, 'PO_Items');
+        f.items.forEach(function (it, n) {
+          if (!txt(it.d) && !Number(it.q)) return;
+          var iid = it.id && all.some(function (x) { return String(x.id) === String(it.id) && String(x.poId) === id; }) ? String(it.id) : Utilities.getUuid().slice(0, 8); keep[iid] = 1;
+          put('PO_Items', function (x) { return String(x.id) === iid; }, { id: iid, poId: id, itemNo: txt(it.no, 20) || String(n + 1), description: txt(it.d, 300), unit: txt(it.u, 20) || 'Mtr', qty: Number(it.q) || 0, rate: Number(it.rate) || '', remarks: txt(it.rm, 200) });
+        });
+        poRows_(ss, 'PO_Items').filter(function (x) { return String(x.poId) === id && !keep[String(x.id)]; }).sort(function (a, b) { return b._r - a._r; }).forEach(function (x) {
+          if (poRows_(ss, 'PO_Qty').some(function (m) { return String(m.itemId) === String(x.id); })) throw new Error('Item "' + x.description + '" already has quantities entered and cannot be removed.');
+          sh.deleteRow(x._r);
+        });
+      }
+      msg = isNew ? 'Added PO' : 'Edited PO'; q.po = id; po = { id: id, poNo: rec.poNo };
+    } else if (op === 'stage') {
+      if (!po) throw new Error('PO not found. Please refresh.');
+      var sk = String(q.stage); if (!PO_S_.some(function (s) { return s[0] === sk; })) throw new Error('Unknown step.');
+      var lab = PO_S_.filter(function (s) { return s[0] === sk; })[0][1];
+      var obj = { poId: String(po.id), stage: sk, by: me.name, at: now };
+      if (f.hasOwnProperty('done')) obj.done = dt(f.done);
+      if (f.hasOwnProperty('na')) obj.na = f.na ? 'Yes' : '';
+      if (f.hasOwnProperty('owner')) obj.owner = txt(f.owner, 80);
+      if (f.hasOwnProperty('rm')) obj.remarks = txt(f.rm, 500);
+      put('PO_Stages', function (x) { return String(x.poId) === String(po.id) && String(x.stage) === sk; }, obj);
+      msg = (f.na ? 'Marked not needed: ' : obj.done ? 'Done: ' : f.hasOwnProperty('done') ? 'Reopened: ' : 'Updated: ') + lab + (obj.done ? ' (' + Utilities.formatDate(obj.done, TZ, 'd MMM') + ')' : '');
+    } else if (op === 'qty') {
+      if (!po) throw new Error('PO not found. Please refresh.');
+      if (PO_Q_.indexOf(f.t) < 0) throw new Error('Unknown quantity type.');
+      var item = poRows_(ss, 'PO_Items').filter(function (x) { return String(x.id) === String(f.it) && String(x.poId) === String(po.id); })[0]; if (!item) throw new Error('Choose an item.');
+      var qn = Number(f.q); if (!(qn > 0)) throw new Error('Enter a quantity above zero.');
+      var sofar = poRows_(ss, 'PO_Qty').filter(function (x) { return String(x.itemId) === String(item.id) && x.type === f.t; }).reduce(function (a, x) { return a + (Number(x.qty) || 0); }, 0);
+      if (sofar + qn > (Number(item.qty) || 0) * 1.1 && !f.force) throw new Error('This takes the total above the ordered quantity (' + item.qty + '). Tick "allow extra" to save anyway.');
+      put('PO_Qty', null, { id: Utilities.getUuid().slice(0, 8), poId: String(po.id), itemId: String(item.id), type: f.t, date: dt(f.d) || poDate_(misDay_(Date.now())), qty: qn, ref: txt(f.ref, 120), extra: txt(f.ex, 200), by: me.name, at: now });
+      msg = ({ made: 'Produced', passed: 'Inspection passed', di: 'DI', sent: 'Dispatched' })[f.t] + ' ' + qn + ' ' + (item.unit || '') + ' · ' + item.description + (f.ref ? ' · ' + txt(f.ref, 60) : '');
+    } else if (op === 'qtyDel') {
+      if (!po) throw new Error('PO not found. Please refresh.');
+      var mv = poRows_(ss, 'PO_Qty').filter(function (x) { return String(x.id) === String(f.mid) && String(x.poId) === String(po.id); })[0]; if (!mv) throw new Error('Entry not found.');
+      poSheet_(ss, 'PO_Qty').deleteRow(mv._r); msg = 'Removed ' + mv.type + ' entry of ' + mv.qty;
+    } else if (op === 'bg') {
+      if (!po) throw new Error('PO not found. Please refresh.');
+      var bid = f.bid || Utilities.getUuid().slice(0, 8);
+      put('PO_BG', f.bid ? function (x) { return String(x.id) === String(f.bid); } : null, { id: bid, poId: String(po.id), type: txt(f.t, 40) || 'Performance', bgNo: txt(f.no, 60), bank: txt(f.bank, 80), value: Number(f.val) || '', issueDate: dt(f.iss), expiryDate: dt(f.exp), claimExpiry: dt(f.cl), status: txt(f.st, 30) || 'Active', remarks: txt(f.rm, 300), by: me.name, at: now });
+      msg = (f.bid ? 'Updated' : 'Added') + ' BG ' + txt(f.no, 60);
+    } else if (op === 'status') {
+      if (!po) throw new Error('PO not found. Please refresh.');
+      var ok = ['Open', 'On hold', 'Completed', 'Cancelled']; if (ok.indexOf(f.st) < 0) throw new Error('Unknown status.');
+      if (f.st === 'Cancelled' && me.role !== 'admin') throw new Error('Only an admin can cancel a PO.');
+      put('PO_List', function (x) { return String(x.id) === String(po.id); }, { status: f.st, updatedAt: now, updatedBy: me.name, remarks: f.rm ? txt(f.rm, 500) : po.remarks });
+      msg = 'Status → ' + f.st + (f.rm ? ' · ' + txt(f.rm, 80) : '');
+    } else throw new Error('Unknown action.');
+    poSheet_(ss, 'PO_Log').appendRow([now, me.name, String(po ? po.id : ''), String(po ? po.poNo : ''), msg]);
+    SpreadsheetApp.flush();
+    CacheService.getScriptCache().remove('alerts');
+    var res = poQuery_(me, r, poBuild_(r, key)); res.saved = q.po || ''; res.msg = msg;
+    return res;
+  } finally { lock.releaseLock(); }
 }
