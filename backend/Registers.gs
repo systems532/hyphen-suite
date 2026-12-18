@@ -328,9 +328,11 @@ function attendBuild_(r, key) {
   var emps = tab('Employees').filter(function (e) { return e.EmpID; }).map(function (e) {
     return { id: e.EmpID, name: String(e.Name).trim(), active: !/^n/i.test(e.Active), shift: [e.ShiftStart, e.ShiftEnd].filter(String).join('–'), off: String(e.WeeklyOff || '').trim(), type: e.StaffType || '', face: pid(e.FacePhoto), faceOn: !!e.FaceRegisteredOn };
   });
+  var rad = {}; tab('Sites').forEach(function (x) { if (x.SiteName) rad[String(x.SiteName).trim()] = Number(x.RadiusM) || 0; });
+  var by = function (site, dist) { var d = Number(dist); if (dist === '' || isNaN(d)) return ''; return Math.max(0, Math.round(d - (rad[String(site || '').trim()] || 0))); };
   var att = tab('Attendance').filter(function (a) { return a.EmpID; }).map(function (a) {
     return { d: day(a, 'Date'), id: a.EmpID, name: String(a.Name).trim(), st: a.Status, in: tm(a, 'InTime'), out: tm(a, 'OutTime'), ip: pid(a.InPhoto), op: pid(a.OutPhoto),
-      isite: a.InSite, ifence: a.InFence, idist: a.InDistanceM, imap: a.InMap, osite: a.OutSite, ofence: a.OutFence, omap: a.OutMap,
+      isite: a.InSite, ifence: a.InFence, idist: a.InDistanceM, iby: by(a.InSite, a.InDistanceM), imap: a.InMap, osite: a.OutSite, ofence: a.OutFence, odist: a.OutDistanceM, oby: by(a.OutSite, a.OutDistanceM), omap: a.OutMap,
       wm: Number(a.WorkedMin) || 0, late: Number(a.LateMin) || 0, early: Number(a.EarlyExitMin) || 0, ot: Number(a.OvertimeMin) || 0, shift: a.ShiftUsed, flags: a.Flags, note: a.Note, iface: a.InFace, oface: a.OutFace };
   });
   var alerts = tab('FaceAlerts').map(function (x) { return { d: day(x, 'Date'), t: x.Time, id: x.EmpID, name: x.Name, stage: x.Stage, why: x.Reason, dist: x.Distance, p: pid(x.Photo) }; }).filter(function (x) { return x.d; });
@@ -458,7 +460,7 @@ function alerts_(me, fresh) {
     var late = recs.filter(function (x) { return x.late > 15; }).sort(function (x, y) { return y.late - x.late; });
     if (late.length) add('info', 'Attendance', 'att_late', late.length + (late.length === 1 ? ' late arrival' : ' late arrivals') + ' today', 'More than 15 minutes after shift start', 'attendance', late.map(function (x) { return [x.name, 'In ' + x.in + ' · late ' + x.late + ' min', 0]; }));
     var outF = recs.filter(function (x) { return /outside/i.test(x.ifence) || /outside/i.test(x.ofence); });
-    if (outF.length) add('warning', 'Attendance', 'att_fence', outF.length + (outF.length === 1 ? ' check-in' : ' check-ins') + ' outside the geofence today', 'Selfie taken away from the allowed site', 'attendance', outF.map(function (x) { return [x.name, (x.isite || '') + (x.idist ? ' · ' + x.idist + ' m away' : ''), 0]; }));
+    if (outF.length) add('warning', 'Attendance', 'att_fence', outF.length + (outF.length === 1 ? ' check-in' : ' check-ins') + ' outside the geofence today', 'Selfie taken away from the allowed site', 'attendance', outF.map(function (x) { return [x.name, (x.isite || '') + (x.iby !== '' && x.iby != null ? ' · ' + x.iby + ' m outside the boundary' : x.idist ? ' · ' + x.idist + ' m from site' : ''), 0]; }));
     var face = a.alerts.filter(function (x) { return x.d === today; });
     if (face.length) add('warning', 'Attendance', 'att_face', face.length + (face.length === 1 ? ' face-check alert' : ' face-check alerts') + ' today', 'Selfie did not match the registered face', 'attendance', face.map(function (x) { return [x.name, x.stage + ' · ' + x.t, 0]; }));
   });
