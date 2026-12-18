@@ -323,7 +323,8 @@ function attendBuild_(r, key) {
   var hm = function (s) { var m = String(s || '').match(/(\d{1,2}):(\d{2})(?::\d{2})?\s*(AM|PM)?/i); if (!m) return ''; var h = +m[1]; if (m[3]) { if (/pm/i.test(m[3]) && h < 12) h += 12; if (/am/i.test(m[3]) && h === 12) h = 0; } return (h < 10 ? '0' : '') + h + ':' + m[2]; };
   // Times are read from the raw cell value: the OutTime column is formatted as a date only, so its display text has no time.
   var tm = function (o, k) { var j = o._h.indexOf(k), x = j >= 0 ? o._v[j] : ''; if (x instanceof Date) return Utilities.formatDate(x, TZ, 'HH:mm'); return hm(o[k]); };
-  var pid = function (u) { var ids = driveIds_(u); if (ids[0]) pids[ids[0]] = 1; return ids[0] || ''; };
+  // Photos are stored as "drive:<fileId>|<thumbId>" by the attendance app, or as a normal Drive link.
+  var pid = function (u) { var m = String(u || '').match(/^\s*drive:([-\w]{20,})/), id = m ? m[1] : (driveIds_(u)[0] || ''); if (id) pids[id] = 1; return id; };
   var emps = tab('Employees').filter(function (e) { return e.EmpID; }).map(function (e) {
     return { id: e.EmpID, name: String(e.Name).trim(), active: !/^n/i.test(e.Active), shift: [e.ShiftStart, e.ShiftEnd].filter(String).join('–'), off: String(e.WeeklyOff || '').trim(), type: e.StaffType || '', face: pid(e.FacePhoto), faceOn: !!e.FaceRegisteredOn };
   });
