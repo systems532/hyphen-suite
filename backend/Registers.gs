@@ -478,6 +478,8 @@ function alerts_(me, fresh) {
   Object.keys(regs).forEach(function (id) { if (regs[id].kind === 'comply') safe(regs[id].title, function () { compAlerts_(add, data(id), now, id); }); });
   // 7. PO Tracker: overdue steps, deliveries due, BG expiry, new POs.
   Object.keys(regs).forEach(function (id) { if (regs[id].kind === 'po') safe(regs[id].title, function () { poAlerts_(add, data(id), now, id); }); });
+  // 9. Security: admin sign-ins from a new device.
+  safe('security', function () { secAlerts_(add, now); });
   // 8. Costing: material rates not updated for a week.
   Object.keys(regs).forEach(function (id) { if (regs[id].kind === 'cost') safe(regs[id].title, function () { coAlerts_(add, data(id), now, id); }); });
 
