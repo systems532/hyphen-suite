@@ -719,12 +719,30 @@ function poRows_(ss, name) {
 }
 function poDay_(v) { if (v === '' || v == null) return 0; if (typeof v === 'number') return v; var m = String(v).match(/^(\d{4})-(\d{2})-(\d{2})$/); if (m) return misDay_(new Date(+m[1], +m[2] - 1, +m[3]).getTime()); var t = misMs_(v); return t ? misDay_(t) : 0; }
 function poDate_(d) { if (!d) return ''; var x = new Date(d * 864e5); return new Date(x.getUTCFullYear(), x.getUTCMonth(), x.getUTCDate()); }
+/** Staff Master sheet: Staff (Name, Department, Active) and PO Step Owners (Owner, Key). Cached 60 s. */
+function staff_(sid) {
+  if (!sid) return null;
+  var c = CacheService.getScriptCache(), hit = c.get('staff_' + sid); if (hit) return JSON.parse(hit);
+  var ss = SpreadsheetApp.openById(sid), out = { on: [], off: [], dept: {}, owners: {} };
+  var st = ss.getSheetByName('Staff');
+  if (st && st.getLastRow() > 1) {
+    var v = st.getRange(1, 1, st.getLastRow(), Math.max(4, st.getLastColumn())).getDisplayValues(), h = v[0].map(norm_);
+    var ni = h.indexOf('name'), di = h.indexOf('department'), ai = h.indexOf('active');
+    v.slice(1).forEach(function (x) { var n = String(x[ni] || '').replace(/\s+/g, ' ').trim(); if (!n) return; var on = ai < 0 || !/^n/i.test(String(x[ai]).trim()); (on ? out.on : out.off).push(n); if (di >= 0 && x[di]) out.dept[n] = String(x[di]).trim(); });
+  }
+  var ow = ss.getSheetByName('PO Step Owners');
+  if (ow && ow.getLastRow() > 1) ow.getRange(2, 1, ow.getLastRow() - 1, 3).getDisplayValues().forEach(function (x) { var k = String(x[2] || '').trim(), n = String(x[1] || '').replace(/\s+/g, ' ').trim(); if (k && n) out.owners[k] = n; });
+  out.off = out.off.filter(function (n) { return out.on.map(norm_).indexOf(norm_(n)) < 0; });
+  try { c.put('staff_' + sid, JSON.stringify(out), 60); } catch (e) {}
+  return out;
+}
 function poBuild_(r, key) {
   var o = scoreOpts_(r), ss = SpreadsheetApp.openById(r.sheetId), now = Date.now();
   var L = poRows_(ss, 'PO_List'), I = poRows_(ss, 'PO_Items'), S = poRows_(ss, 'PO_Stages'), Q = poRows_(ss, 'PO_Qty'), B = poRows_(ss, 'PO_BG');
   var lg = poSheet_(ss, 'PO_Log'), ln = lg.getLastRow() - 1, log = [];
   if (ln > 0) { var lv = lg.getRange(Math.max(2, ln - 298), 1, Math.min(ln, 299), 5).getValues(); lv.forEach(function (x) { if (x[0]) log.push([x[0] instanceof Date ? x[0].getTime() : misMs_(x[0]), String(x[1]), String(x[2]), String(x[3]), String(x[4])]); }); }
-  var owners = o.owners || {};
+  var sm = null; try { sm = staff_(o.staff); } catch (e) {}
+  var owners = (sm && sm.owners) || o.owners || {};
   var data = {
     kind: 'po', at: now, rows: [],
     stages: PO_S_.map(function (s) { return { k: s[0], l: s[1], who: owners[s[0]] || s[2], base: s[3], off: s[4], g: s[5] }; }),
@@ -733,7 +751,7 @@ function poBuild_(r, key) {
     st: S.map(function (x) { return { po: String(x.poId), k: String(x.stage), d: poDay_(x.done), na: /^y|true/i.test(String(x.na)), who: String(x.owner), rm: String(x.remarks), by: String(x.by), at: Number(x.at) || 0 }; }),
     qty: Q.map(function (x) { return { id: String(x.id), po: String(x.poId), it: String(x.itemId), t: String(x.type), d: poDay_(x.date), q: Number(x.qty) || 0, ref: String(x.ref), ex: String(x.extra), by: String(x.by), at: Number(x.at) || 0 }; }),
     bgs: B.map(function (x) { return { id: String(x.id), po: String(x.poId), t: String(x.type), no: String(x.bgNo), bank: String(x.bank), val: Number(x.value) || 0, iss: poDay_(x.issueDate), exp: poDay_(x.expiryDate), cl: poDay_(x.claimExpiry), st: String(x.status || 'Active'), rm: String(x.remarks) }; }),
-    log: log.reverse()
+    log: log.reverse(), staff: sm ? sm.on : null, left: sm ? sm.off : [], dept: sm ? sm.dept : {}, staffUrl: o.staff ? 'https://docs.google.com/spreadsheets/d/' + o.staff + '/edit' : ''
   };
   bigPut_(key, data, REG_TTL);
   return data;
@@ -742,7 +760,8 @@ function poQuery_(me, r, data) {
   var out = JSON.parse(JSON.stringify(data)); delete out.rows;
   out.ok = true; out.reg = { id: r.id, title: r.title }; out.today = misDay_(Date.now()); out.me = me.name;
   out.admin = me.role === 'admin'; out.sheetUrl = me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '';
-  out.people = rows_('Users').filter(function (u) { return truthy_(u.active) && u.name; }).map(function (u) { return String(u.name); }).sort();
+  out.people = data.staff && data.staff.length ? data.staff.slice().sort() : rows_('Users').filter(function (u) { return truthy_(u.active) && u.name; }).map(function (u) { return String(u.name); }).sort();
+  if (me.role !== 'admin') out.staffUrl = '';
   return out;
 }
 /** Planned day for each stage of one PO: {k: {p: plannedDay, d: doneDay, na: bool}} */
@@ -770,6 +789,9 @@ function poAlerts_(add, data, now, regId) {
   if (soon.length) add('warning', 'Orders', 'po_soon', soon.length + (soon.length === 1 ? ' PO is' : ' POs are') + ' due for delivery in the next 7 days', 'PO Tracker', regId, soon);
   var bg = data.bgs.filter(function (b) { return !/release|closed|return/i.test(b.st) && b.exp && b.exp <= today + 30; }).map(function (b) { var p = data.po.filter(function (x) { return x.id === b.po; })[0] || {}; return [(b.no || 'BG') + ' · ' + (p.cu || ''), (b.exp < today ? 'Expired ' : 'Expires ') + dayN_(b.exp) + ' · PO ' + (p.no || ''), 0]; });
   if (bg.length) add('warning', 'Orders', 'po_bg', bg.length + (bg.length === 1 ? ' bank guarantee expires' : ' bank guarantees expire') + ' within 30 days', 'PO Tracker · extend or get it released', regId, bg);
+  var gone = (data.left || []).map(norm_), lefts = [];
+  if (gone.length) open.forEach(function (p) { var pl = poPlan_(p, data.stages, data.st); data.stages.forEach(function (s) { var x = pl[s.k]; if (!x.d && !x.na && gone.indexOf(norm_(x.who)) >= 0) lefts.push([p.no + ' · ' + p.cu, s.l + ' · ' + x.who + ' has left — reassign', 0]); }); });
+  if (lefts.length) add('warning', 'Orders', 'po_left', lefts.length + (lefts.length === 1 ? ' PO step is' : ' PO steps are') + ' with staff who left', 'PO Tracker · choose a new owner (Staff Master sheet or inside the PO)', regId, lefts);
   var fresh = data.po.filter(function (p) { return p.ca > now - 864e5; });
   if (fresh.length) add('info', 'Orders', 'po_new_' + fresh[0].ca, fresh.length + ' new PO' + (fresh.length === 1 ? '' : 's') + ' added', 'PO Tracker · last 24 hours', regId, fresh.map(function (p) { return [p.no + ' · ' + p.cu, 'Delivery due ' + (p.due ? dayN_(p.due) : '—') + ' · by ' + p.cb, p.ca]; }));
 }
