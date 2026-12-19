@@ -43,7 +43,7 @@ function regData_(r, fresh) {
     if (hit) {
       // Cheap change check (at most once a minute): reload only if the sheet was edited after our copy.
       if (Date.now() - hit.at < 120000 || c.get('chk_' + r.id)) return hit;
-      if (r.kind === 'mis') { if (Date.now() - hit.at < 900000) return hit; } else if (r.kind === 'comply' || r.kind === 'po') { if (Date.now() - hit.at < 180000) return hit; } else {
+      if (r.kind === 'mis') { if (Date.now() - hit.at < 900000) return hit; } else if (r.kind === 'comply' || r.kind === 'po' || r.kind === 'cost') { if (Date.now() - hit.at < 180000) return hit; } else {
       var lu = 0; try { lu = DriveApp.getFileById(r.sheetId).getLastUpdated().getTime(); } catch (e) {}
       c.put('chk_' + r.id, '1', 60);
       if (lu && lu <= hit.at) return hit; }
@@ -55,6 +55,7 @@ function regData_(r, fresh) {
   if (r.kind === 'mis') return misBuild_(r, key);
   if (r.kind === 'comply') return compBuild_(r, key);
   if (r.kind === 'po') return poBuild_(r, key);
+  if (r.kind === 'cost') return coBuild_(r, key);
   var ss = SpreadsheetApp.openById(r.sheetId), sh = ss.getSheetByName(r.tab), form = '';
   try { var fu = ss.getFormUrl(), fm = fu && fu.match(/\/forms\/d\/([-\w]+)/); if (fm) form = 'https://docs.google.com/forms/d/' + fm[1] + '/viewform'; } catch (e) {}
   var v = sh.getDataRange().getValues(), d = sh.getDataRange().getDisplayValues();
@@ -102,6 +103,7 @@ function regQuery_(me, q) {
   if (r.kind === 'attend') return attendQuery_(me, r, data, q);
   if (r.kind === 'comply') return compQuery_(me, r, data);
   if (r.kind === 'po') return poQuery_(me, r, data);
+  if (r.kind === 'cost') return coQuery_(me, r, data);
   if (r.kind === 'mis') return { ok: true, kind: 'mis', reg: { id: r.id, title: r.title }, srcs: data.srcs.map(function (x) { var y = JSON.parse(JSON.stringify(x)); if (me.role !== 'admin') y.url = ''; return y; }), who: data.who, ev: data.ev, today: misDay_(Date.now()), at: data.at };
   if (r.kind === 'fms') return { ok: true, kind: 'fms', reg: { id: r.id, title: r.title, titleField: r.titleField, subtitleField: r.subtitleField, keyFields: list_(r.keyFields), qtyField: r.qtyField, dueField: r.statusField, sheetUrl: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '' }, form: data.form || '', key: data.key, steps: data.steps, orders: data.orders, stats: { total: data.orders.length }, rows: [], at: data.at };
   var tz = TZ, today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd'), now = Date.now();
@@ -476,6 +478,8 @@ function alerts_(me, fresh) {
   Object.keys(regs).forEach(function (id) { if (regs[id].kind === 'comply') safe(regs[id].title, function () { compAlerts_(add, data(id), now, id); }); });
   // 7. PO Tracker: overdue steps, deliveries due, BG expiry, new POs.
   Object.keys(regs).forEach(function (id) { if (regs[id].kind === 'po') safe(regs[id].title, function () { poAlerts_(add, data(id), now, id); }); });
+  // 8. Costing: material rates not updated for a week.
+  Object.keys(regs).forEach(function (id) { if (regs[id].kind === 'cost') safe(regs[id].title, function () { coAlerts_(add, data(id), now, id); }); });
 
   var rank = { critical: 0, warning: 1, info: 2 };
   out.sort(function (a, b) { return rank[a.sev] - rank[b.sev]; });
@@ -876,4 +880,141 @@ function poSave_(me, q) {
     var res = poQuery_(me, r, poBuild_(r, key)); res.saved = q.po || ''; res.msg = msg;
     return res;
   } finally { lock.releaseLock(); }
+}
+
+/* =====================================================================
+ * Cable Costing (kind 'cost'): material rates, products, sizes with
+ * kg/km weights, saved costings and a rate history. Tabs Cost_* in the
+ * register's sheet; seeded from the old costing calculator on first use.
+ * Prices are worked out in the browser so changes show instantly.
+ * opts: {"editors": "Name1, Name2"} lets those staff update rates.
+ * ===================================================================== */
+PO_T_.Cost_Rates = ['key', 'material', 'rate', 'unit', 'updatedAt', 'updatedBy'];
+PO_T_.Cost_Products = ['id', 'name', 'fullName', 'materials', 'jobWork', 'overhead', 'wastage', 'packing', 'freight', 'margin', 'order', 'notes', 'active'];
+PO_T_.Cost_Sizes = ['id', 'product', 'size', 'sqmm', 'strand', 'dia', 'al', 'alloy', 'steel', 'cu', 'xlpe', 'xlpeb', 'pvc', 'inner', 'armw', 'arms', 'outer', 'notes', 'order'];
+PO_T_.Cost_Saved = ['id', 'title', 'customer', 'product', 'data', 'total', 'by', 'at'];
+PO_T_.Cost_Log = ['at', 'user', 'type', 'key', 'old', 'new', 'note'];
+var CO_W_ = ['al', 'alloy', 'steel', 'cu', 'xlpe', 'xlpeb', 'pvc', 'inner', 'armw', 'arms', 'outer'];
+var CO_SEED_ = {"rates":[["al","Aluminium (EC rod)",375],["alloy","Aluminium alloy rod",400],["steel","Steel / GI core wire",70],["cu","Copper",1450],["xlpe","XLPE compound",160],["pvc","PVC insulation compound",120],["xlpeb","XLPE black UV (AB cable)",180],["inner","Inner sheath PVC",45],["armw","Armour — round wire",75],["arms","Armour — flat strip",75],["outer","Outer sheath PVC",60]],"prods":[["acsr","ACSR","ACSR conductor (Al + steel core)","al,steel",15,0,0,0,0,0,1,"Old app used Al Rs 360/kg for ACSR."],["aaac","AAAC","AAAC conductor (Al alloy)","alloy",15,0,0,0,0,0,2,""],["abc","AB Cable","Aerial bunched cable — Al phase + Al-alloy messenger, black XLPE","al,alloy,xlpeb",15,0,0,0,0,0,3,""],["c4","4-Core XLPE armoured","4-Core Al XLPE armoured cable, 1.1 kV","al,xlpe,inner,arms,outer",15,0,0,0,0,0,4,"Armour taken as flat strip. Change the materials if a size uses round wire."],["c35","3.5-Core XLPE armoured","3.5-Core Al XLPE armoured cable, 1.1 kV","al,xlpe,inner,arms,outer",15,0,0,0,0,0,5,"Armour taken as flat strip."],["c3h","3-Core XLPE 1.9/3.3 kV","3-Core Al XLPE armoured cable, 1.9/3.3 kV (A2XFY)","al,xlpe,inner,arms,outer",20,3,0,0,0,0,6,"From the June costing: labour 20%, overheads 3%."]],"sizes":[{"id":"acsr1","product":"acsr","size":"Weasel","sqmm":30,"strand":"6/2.59 + 1/2.59","al":87,"steel":41,"order":1},{"id":"acsr2","product":"acsr","size":"Rabbit","sqmm":50,"strand":"6/3.35 + 1/3.35","al":147,"steel":68,"order":2},{"id":"acsr3","product":"acsr","size":"Racoon","sqmm":80,"strand":"6/4.09 + 1/4.09","al":217,"steel":102,"order":3},{"id":"acsr4","product":"acsr","size":"Dog","sqmm":100,"strand":"6/4.72 + 7/1.57","al":288,"steel":106,"order":4},{"id":"acsr5","product":"acsr","size":"Wolf","sqmm":150,"strand":"30/2.59 + 7/2.59","al":436,"steel":290,"order":5},{"id":"acsr6","product":"acsr","size":"Panther","sqmm":200,"strand":"30/3.00 + 7/3.00","al":584,"steel":390,"order":6},{"id":"acsr7","product":"acsr","size":"Zebra","sqmm":420,"strand":"54/3.18 + 7/3.18","al":1185,"steel":435,"order":7},{"id":"aaac1","product":"aaac","size":"Weasel","sqmm":34,"strand":"7/2.50","alloy":94,"order":1},{"id":"aaac2","product":"aaac","size":"Rabbit","sqmm":55,"strand":"7/3.15","alloy":149.2,"order":2},{"id":"aaac3","product":"aaac","size":"Racoon","sqmm":80,"strand":"7/3.81","alloy":218.26,"order":3},{"id":"aaac4","product":"aaac","size":"Dog","sqmm":100,"strand":"7/4.26","alloy":272.86,"order":4},{"id":"aaac5","product":"aaac","size":"Dog-UP","sqmm":125,"strand":"19/2.89","alloy":342.51,"order":5},{"id":"aaac6","product":"aaac","size":"Coyote","sqmm":148,"strand":"19/3.15","alloy":406.91,"order":6},{"id":"aaac7","product":"aaac","size":"Wolf","sqmm":173,"strand":"19/3.40","alloy":474.02,"order":7},{"id":"aaac8","product":"aaac","size":"Wolf-UP","sqmm":200,"strand":"19/3.66","alloy":549.4,"order":8},{"id":"aaac9","product":"aaac","size":"Panther","sqmm":232,"strand":"19/3.94","alloy":636.63,"order":9},{"id":"c4_1","product":"c4","size":"4C x 16","sqmm":16,"strand":"7/1.72","dia":20,"al":172,"xlpe":68,"inner":70,"arms":264,"outer":160,"order":1},{"id":"c4_2","product":"c4","size":"4C x 25","sqmm":25,"strand":"7/2.16","dia":23,"al":270,"xlpe":80,"inner":80,"arms":308,"outer":200,"order":2},{"id":"c4_3","product":"c4","size":"4C x 35","sqmm":35,"strand":"7/2.54","dia":26,"al":380,"xlpe":100,"inner":90,"arms":352,"outer":250,"order":3},{"id":"c4_4","product":"c4","size":"4C x 50","sqmm":50,"strand":"7/3.05","dia":29,"al":540,"xlpe":140,"inner":120,"arms":396,"outer":300,"order":4},{"id":"c4_5","product":"c4","size":"4C x 70","sqmm":70,"strand":"19/2.18","dia":33,"al":760,"xlpe":180,"inner":140,"arms":440,"outer":350,"order":5},{"id":"c4_6","product":"c4","size":"4C x 95","sqmm":95,"strand":"19/2.54","dia":34,"al":1020,"xlpe":240,"inner":165,"arms":484,"outer":400,"order":6},{"id":"c4_7","product":"c4","size":"4C x 120","sqmm":120,"strand":"19/2.85","dia":41,"al":1296,"xlpe":280,"inner":180,"arms":528,"outer":450,"order":7},{"id":"c4_8","product":"c4","size":"4C x 150","sqmm":150,"strand":"19/3.18","dia":47,"al":1624,"xlpe":320,"inner":200,"arms":572,"outer":500,"order":8},{"id":"c4_9","product":"c4","size":"4C x 185","sqmm":185,"strand":"37/2.54","dia":52,"al":2000,"xlpe":360,"inner":220,"arms":616,"outer":600,"order":9},{"id":"c4_10","product":"c4","size":"4C x 240","sqmm":240,"strand":"37/2.85","dia":58,"al":2594,"xlpe":440,"inner":250,"arms":748,"outer":750,"order":10},{"id":"c4_11","product":"c4","size":"4C x 300","sqmm":300,"strand":"37/3.21","dia":66,"al":3243,"xlpe":600,"inner":275,"arms":836,"outer":850,"order":11},{"id":"c4_12","product":"c4","size":"4C x 400","sqmm":400,"strand":"61/2.89","dia":75,"al":4324,"xlpe":720,"inner":300,"arms":968,"outer":950,"order":12},{"id":"c35_1","product":"c35","size":"3.5C x 25","sqmm":25,"strand":"25: 7/2.16 + 16: 7/1.72","dia":22,"al":236,"xlpe":75,"inner":75,"arms":286,"outer":200,"notes":"Al weight looks ~4% low (3x25 + 16 sq mm ≈ 246 kg/km). Please check.","order":1},{"id":"c35_2","product":"c35","size":"3.5C x 35","sqmm":35,"strand":"35: 7/2.54 + 16: 7/1.72","dia":25,"al":331,"xlpe":90,"inner":85,"arms":308,"outer":250,"notes":"","order":2},{"id":"c35_3","product":"c35","size":"3.5C x 50","sqmm":50,"strand":"50: 7/3.05 + 25: 7/2.16","dia":28,"al":473,"xlpe":120,"inner":110,"arms":352,"outer":300,"notes":"","order":3},{"id":"c35_4","product":"c35","size":"3.5C x 70","sqmm":70,"strand":"70: 19/2.18 + 35: 7/2.54","dia":32,"al":662,"xlpe":160,"inner":130,"arms":396,"outer":350,"notes":"","order":4},{"id":"c35_5","product":"c35","size":"3.5C x 95","sqmm":95,"strand":"95: 19/2.54 + 50: 7/3.05","dia":35,"al":898,"xlpe":210,"inner":150,"arms":462,"outer":400,"notes":"","order":5},{"id":"c35_6","product":"c35","size":"3.5C x 120","sqmm":120,"strand":"120: 19/2.85 + 70: 19/2.18","dia":39,"al":1135,"xlpe":250,"inner":180,"arms":528,"outer":450,"notes":"","order":6},{"id":"c35_7","product":"c35","size":"3.5C x 150","sqmm":150,"strand":"150: 19/3.18 + 70: 19/2.18","dia":44,"al":1419,"xlpe":280,"inner":200,"arms":572,"outer":500,"notes":"","order":7},{"id":"c35_8","product":"c35","size":"3.5C x 185","sqmm":185,"strand":"185: 37/2.54 + 95: 19/2.54","dia":49,"al":1750,"xlpe":320,"inner":220,"arms":616,"outer":600,"notes":"","order":8},{"id":"c35_9","product":"c35","size":"3.5C x 240","sqmm":240,"strand":"240: 37/2.85 + 120: 19/2.85","dia":54,"al":2270,"xlpe":400,"inner":250,"arms":748,"outer":750,"notes":"","order":9},{"id":"c35_10","product":"c35","size":"3.5C x 300","sqmm":300,"strand":"300: 37/3.22 + 150: 19/3.18","dia":64,"al":2838,"xlpe":550,"inner":275,"arms":836,"outer":850,"notes":"","order":10},{"id":"c35_11","product":"c35","size":"3.5C x 400","sqmm":400,"strand":"400: 61/2.89 + 185: 37/2.54","dia":72,"al":3784,"xlpe":660,"inner":300,"arms":968,"outer":950,"notes":"","order":11},{"id":"c3h_1","product":"c3h","size":"3C x 300","sqmm":300,"strand":"","al":2395,"xlpe":445,"inner":195,"arms":965,"outer":738,"order":1},{"id":"abc_1","product":"abc","size":"3C x 16 + 25","sqmm":16,"strand":"7/1.70 + 7/2.14","al":129,"alloy":67,"xlpeb":66,"order":1},{"id":"abc_2","product":"abc","size":"3C x 25 + 25","sqmm":25,"strand":"7/2.14 + 7/2.14","al":201,"alloy":67,"xlpeb":90,"order":2},{"id":"abc_3","product":"abc","size":"3C x 35 + 16 + 25","sqmm":35,"strand":"7/2.52 + 7/1.70 + 7/2.14","al":328,"alloy":67,"xlpeb":130,"order":3},{"id":"abc_4","product":"abc","size":"3C x 50 + 16 + 35","sqmm":50,"strand":"7/3.00 + 7/1.70 + 7/2.52","al":448,"alloy":95,"xlpeb":175,"order":4},{"id":"abc_5","product":"abc","size":"3C x 70 + 16 + 50","sqmm":70,"strand":"19/2.15 + 7/1.70 + 7/3.00","al":613,"alloy":135,"xlpeb":205,"order":5},{"id":"abc_6","product":"abc","size":"3C x 95 + 16 + 70","sqmm":95,"strand":"19/2.52 + 7/1.70 + 7/3.57","al":814,"alloy":190,"xlpeb":235,"order":6},{"id":"abc_7","product":"abc","size":"3C x 120 + 16 + 70","sqmm":120,"strand":"19/2.82 + 7/1.70 + 7/3.57","al":1018,"alloy":190,"xlpeb":265,"order":7},{"id":"abc_8","product":"abc","size":"3C x 120 + 16 + 95","sqmm":120,"strand":"19/2.82 + 7/1.70 + 7/4.15","al":1018,"alloy":257,"xlpeb":265,"order":8},{"id":"abc_9","product":"abc","size":"3C x 150 + 16 + 95","sqmm":150,"strand":"19/3.17 + 7/1.70 + 7/4.15","al":1261,"alloy":257,"xlpeb":295,"order":9},{"id":"abc_10","product":"abc","size":"3C x 150 + 16 + 120","sqmm":150,"strand":"19/3.17 + 7/1.70 + 19/2.82","al":1261,"alloy":330,"xlpeb":295,"order":10}]};
+function coSeed_(ss) {
+  var put = function (name, rows) { if (!rows.length) return; var sh = poSheet_(ss, name), head = PO_T_[name]; sh.getRange(sh.getLastRow() + 1, 1, rows.length, head.length).setValues(rows.map(function (r) { return head.map(function (k, i) { return Array.isArray(r) ? (r[i] == null ? '' : r[i]) : (r[k] == null ? '' : r[k]); }); })); };
+  var now = new Date();
+  if (!poRows_(ss, 'Cost_Rates').length) put('Cost_Rates', CO_SEED_.rates.map(function (r) { return [r[0], r[1], r[2], 'Rs/kg', now, 'Setup']; }));
+  if (!poRows_(ss, 'Cost_Products').length) {
+    put('Cost_Products', CO_SEED_.prods.map(function (p) { return p.concat(['Yes']); }));
+    if (!poRows_(ss, 'Cost_Sizes').length) put('Cost_Sizes', CO_SEED_.sizes);
+  }
+  SpreadsheetApp.flush();
+}
+function coNum_(v) { var n = parseFloat(String(v == null ? '' : v).replace(/[^0-9.\-]/g, '')); return isNaN(n) ? 0 : n; }
+function coBuild_(r, key) {
+  var ss = SpreadsheetApp.openById(r.sheetId);
+  ['Cost_Rates', 'Cost_Products', 'Cost_Sizes', 'Cost_Saved', 'Cost_Log'].forEach(function (n) { poSheet_(ss, n); });
+  if (!poRows_(ss, 'Cost_Rates').length || !poRows_(ss, 'Cost_Products').length) coSeed_(ss);
+  var lg = poSheet_(ss, 'Cost_Log'), ln = lg.getLastRow() - 1, log = [];
+  if (ln > 0) lg.getRange(Math.max(2, ln - 498), 1, Math.min(ln, 499), 7).getValues().forEach(function (x) { if (x[0]) log.push([x[0] instanceof Date ? x[0].getTime() : misMs_(x[0]), String(x[1]), String(x[2]), String(x[3]), x[4] === '' ? '' : String(x[4]), x[5] === '' ? '' : String(x[5]), String(x[6])]); });
+  var data = {
+    kind: 'cost', at: Date.now(), rows: [],
+    rates: poRows_(ss, 'Cost_Rates').filter(function (x) { return x.key; }).map(function (x) { return { k: String(x.key).trim(), l: String(x.material || x.key), v: coNum_(x.rate), u: String(x.unit || 'Rs/kg'), at: Number(x.updatedAt) || 0, by: String(x.updatedBy) }; }),
+    prods: poRows_(ss, 'Cost_Products').filter(function (x) { return x.id && !/^n/i.test(String(x.active)); }).map(function (x) { return { id: String(x.id).trim(), n: String(x.name), fn: String(x.fullName || x.name), m: String(x.materials).split(/[,|]/).map(function (s) { return s.trim(); }).filter(String), jw: coNum_(x.jobWork), oh: coNum_(x.overhead), ws: coNum_(x.wastage), pk: coNum_(x.packing), fr: coNum_(x.freight), mg: coNum_(x.margin), o: coNum_(x.order), nt: String(x.notes) }; }).sort(function (a, b) { return a.o - b.o; }),
+    sizes: poRows_(ss, 'Cost_Sizes').filter(function (x) { return x.id && x.product; }).map(function (x) { var w = {}; CO_W_.forEach(function (k) { var n = coNum_(x[k]); if (n) w[k] = n; }); return { id: String(x.id).trim(), p: String(x.product).trim(), n: String(x.size), q: coNum_(x.sqmm), s: String(x.strand), d: coNum_(x.dia), w: w, nt: String(x.notes), o: coNum_(x.order) }; }).sort(function (a, b) { return a.o - b.o || a.q - b.q; }),
+    saved: poRows_(ss, 'Cost_Saved').filter(function (x) { return x.id; }).map(function (x) { var d = {}; try { d = JSON.parse(x.data); } catch (e) {} return { id: String(x.id), t: String(x.title), cu: String(x.customer), p: String(x.product), d: d, tot: coNum_(x.total), by: String(x.by), at: Number(x.at) || 0 }; }).sort(function (a, b) { return b.at - a.at; }),
+    log: log.reverse()
+  };
+  bigPut_(key, data, REG_TTL);
+  return data;
+}
+function coCan_(me, r) {
+  if (me.role === 'admin') return true;
+  var o = scoreOpts_(r), ed = String(o.editors || '').split(',').map(norm_).filter(String);
+  return ed.indexOf(norm_(me.name)) >= 0 || ed.indexOf(norm_(me.email)) >= 0;
+}
+function coQuery_(me, r, data) {
+  var out = JSON.parse(JSON.stringify(data)); delete out.rows;
+  out.ok = true; out.reg = { id: r.id, title: r.title }; out.me = me.name; out.admin = me.role === 'admin'; out.canRate = coCan_(me, r);
+  out.sheetUrl = me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '';
+  if (me.role !== 'admin') out.saved = out.saved.filter(function (s) { return norm_(s.by) === norm_(me.name); });
+  return out;
+}
+function coSave_(me, q) {
+  var r = regFor_(me, q.id); if (r.kind !== 'cost') throw new Error('Not a costing app.');
+  var lock = LockService.getScriptLock(); lock.waitLock(20000);
+  try {
+    var ss = SpreadsheetApp.openById(r.sheetId), key = 'reg_' + r.id, now = new Date(), op = q.op, f = q.f || {}, msg = '', logs = [];
+    var txt = function (v, n) { return String(v == null ? '' : v).trim().slice(0, n || 200); };
+    var put = function (name, match, obj) {
+      var sh = poSheet_(ss, name), head = PO_T_[name], hit = match ? poRows_(ss, name).filter(match)[0] : null;
+      var cur = hit ? sh.getRange(hit._r, 1, 1, head.length).getValues()[0] : head.map(function () { return ''; });
+      var row = head.map(function (k, i) { return obj.hasOwnProperty(k) ? obj[k] : cur[i]; });
+      if (hit) sh.getRange(hit._r, 1, 1, head.length).setValues([row]); else sh.appendRow(row);
+      return hit;
+    };
+    var admin = function () { if (me.role !== 'admin') throw new Error('Only an admin can change products and sizes.'); };
+    if (op === 'rates') {
+      if (!coCan_(me, r)) throw new Error('You can work out prices but not change the saved rates. Ask an admin.');
+      var cur = poRows_(ss, 'Cost_Rates'), n = 0, ch = [];
+      Object.keys(f.rates || {}).forEach(function (k) {
+        var v = Number(f.rates[k]); if (!(v >= 0) || v > 1e6) throw new Error('Check the rate for ' + k + '.');
+        var x = cur.filter(function (y) { return String(y.key) === k; })[0]; if (!x) throw new Error('Unknown material ' + k + '.');
+        if (coNum_(x.rate) === v) return;
+        put('Cost_Rates', function (y) { return String(y.key) === k; }, { rate: v, updatedAt: now, updatedBy: me.name });
+        logs.push([now, me.name, 'rate', k, coNum_(x.rate), v, txt(f.note, 200)]); ch.push(String(x.material || k) + ' ' + coNum_(x.rate) + ' → ' + v); n++;
+      });
+      if (!n) throw new Error('No rate was changed.');
+      msg = 'Rates updated: ' + ch.join(', ');
+    } else if (op === 'mat') {
+      admin(); var mk = txt(f.k, 20).toLowerCase(), cr = poRows_(ss, 'Cost_Rates').filter(function (y) { return String(y.key) === mk; })[0];
+      if (!cr) throw new Error('Unknown material.');
+      put('Cost_Rates', function (y) { return String(y.key) === mk; }, { material: txt(f.l, 60) || cr.material });
+      msg = 'Renamed material ' + mk; logs.push([now, me.name, 'material', mk, String(cr.material), txt(f.l, 60), '']);
+    } else if (op === 'prod') {
+      admin(); if (!txt(f.n)) throw new Error('Enter a product name.');
+      var mats = (f.m || []).filter(function (k) { return CO_W_.indexOf(k) >= 0; }); if (!mats.length) throw new Error('Pick at least one material.');
+      var pid = txt(f.id, 40) || 'p' + Utilities.getUuid().slice(0, 6), had = poRows_(ss, 'Cost_Products').filter(function (y) { return String(y.id) === pid; })[0];
+      var po = { id: pid, name: txt(f.n, 60), fullName: txt(f.fn, 160) || txt(f.n, 60), materials: mats.join(','), jobWork: Number(f.jw) || 0, overhead: Number(f.oh) || 0, wastage: Number(f.ws) || 0, packing: Number(f.pk) || 0, freight: Number(f.fr) || 0, margin: Number(f.mg) || 0, notes: txt(f.nt, 300), active: 'Yes' };
+      if (!had) po.order = poRows_(ss, 'Cost_Products').length + 1;
+      put('Cost_Products', had ? function (y) { return String(y.id) === pid; } : null, po);
+      msg = (had ? 'Updated product ' : 'Added product ') + po.name; logs.push([now, me.name, 'product', pid, '', '', msg]); q.saved = pid;
+    } else if (op === 'prodDel') {
+      admin(); var pr = poRows_(ss, 'Cost_Products').filter(function (y) { return String(y.id) === String(f.id); })[0]; if (!pr) throw new Error('Product not found.');
+      put('Cost_Products', function (y) { return String(y.id) === String(f.id); }, { active: 'No' });
+      msg = 'Removed product ' + pr.name; logs.push([now, me.name, 'product', String(f.id), '', '', msg]);
+    } else if (op === 'size') {
+      admin(); if (!txt(f.n)) throw new Error('Enter the size name.');
+      var prd = poRows_(ss, 'Cost_Products').filter(function (y) { return String(y.id) === String(f.p); })[0]; if (!prd) throw new Error('Choose the product.');
+      var all = poRows_(ss, 'Cost_Sizes'), sid = txt(f.id, 40), old = sid ? all.filter(function (y) { return String(y.id) === sid; })[0] : null;
+      if (all.some(function (y) { return String(y.product) === String(f.p) && norm_(y.size) === norm_(f.n) && String(y.id) !== sid; })) throw new Error(txt(f.n) + ' already exists in this product.');
+      if (!old) sid = String(f.p) + '_' + Utilities.getUuid().slice(0, 6);
+      var so = { id: sid, product: String(f.p), size: txt(f.n, 60), sqmm: Number(f.q) || '', strand: txt(f.s, 80), dia: Number(f.d) || '', notes: txt(f.nt, 300) };
+      var ch2 = [];
+      CO_W_.forEach(function (k) { if (f.w && f.w.hasOwnProperty(k)) { var v = Number(f.w[k]) || ''; if (old && coNum_(old[k]) !== coNum_(v)) ch2.push(k + ' ' + coNum_(old[k]) + ' → ' + coNum_(v)); so[k] = v; } });
+      if (!old) so.order = all.filter(function (y) { return String(y.product) === String(f.p); }).length + 1;
+      put('Cost_Sizes', old ? function (y) { return String(y.id) === sid; } : null, so);
+      msg = (old ? 'Updated ' : 'Added ') + so.size + ' (' + prd.name + ')' + (ch2.length ? ': ' + ch2.join(', ') + ' kg/km' : '');
+      logs.push([now, me.name, 'size', sid, '', '', msg]); q.saved = sid;
+    } else if (op === 'sizeDel') {
+      admin(); var sz = poRows_(ss, 'Cost_Sizes').filter(function (y) { return String(y.id) === String(f.id); })[0]; if (!sz) throw new Error('Size not found.');
+      poSheet_(ss, 'Cost_Sizes').deleteRow(sz._r); msg = 'Deleted size ' + sz.size; logs.push([now, me.name, 'size', String(f.id), '', '', msg]);
+    } else if (op === 'save') {
+      if (!txt(f.t)) throw new Error('Give the costing a name.');
+      var d = f.d || {}, js = JSON.stringify(d); if (js.length > 45000) throw new Error('Too many sizes to save in one costing.');
+      var cid = txt(f.cid, 20), mine = cid ? poRows_(ss, 'Cost_Saved').filter(function (y) { return String(y.id) === cid; })[0] : null;
+      if (mine && me.role !== 'admin' && norm_(mine.by) !== norm_(me.name)) throw new Error('You can only change your own costings.');
+      if (!mine) cid = Utilities.getUuid().slice(0, 8);
+      put('Cost_Saved', mine ? function (y) { return String(y.id) === cid; } : null, { id: cid, title: txt(f.t, 120), customer: txt(f.cu, 120), product: txt(f.p, 40), data: js, total: Number(f.tot) || 0, by: mine ? mine.by : me.name, at: now });
+      msg = 'Saved costing "' + txt(f.t, 120) + '"'; logs.push([now, me.name, 'saved', cid, '', '', msg]); q.saved = cid;
+    } else if (op === 'saveDel') {
+      var sv = poRows_(ss, 'Cost_Saved').filter(function (y) { return String(y.id) === String(f.cid); })[0]; if (!sv) throw new Error('Costing not found.');
+      if (me.role !== 'admin' && norm_(sv.by) !== norm_(me.name)) throw new Error('You can only delete your own costings.');
+      poSheet_(ss, 'Cost_Saved').deleteRow(sv._r); msg = 'Deleted costing "' + sv.title + '"'; logs.push([now, me.name, 'saved', String(f.cid), '', '', msg]);
+    } else throw new Error('Unknown action.');
+    if (logs.length) { var lsh = poSheet_(ss, 'Cost_Log'); lsh.getRange(lsh.getLastRow() + 1, 1, logs.length, 7).setValues(logs); }
+    SpreadsheetApp.flush();
+    var res = coQuery_(me, r, coBuild_(r, key)); res.savedId = q.saved || ''; res.msg = msg;
+    return res;
+  } finally { lock.releaseLock(); }
+}
+function coAlerts_(add, data, now, regId) {
+  var last = data.rates.reduce(function (a, x) { return Math.max(a, x.at || 0); }, 0), days = last ? Math.floor((now - last) / 864e5) : 99;
+  if (days >= 7) add('info', 'Costing', 'co_rates', 'Costing rates not updated for ' + days + ' days', 'Cable Costing · update today\'s aluminium, copper and compound rates', regId, data.rates.slice(0, 6).map(function (x) { return [x.l, 'Rs ' + x.v + '/kg', x.at]; }));
 }
