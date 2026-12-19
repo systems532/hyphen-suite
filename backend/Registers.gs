@@ -43,7 +43,7 @@ function regData_(r, fresh) {
     if (hit) {
       // Cheap change check (at most once a minute): reload only if the sheet was edited after our copy.
       if (Date.now() - hit.at < 120000 || c.get('chk_' + r.id)) return hit;
-      if (r.kind === 'mis') { if (Date.now() - hit.at < 900000) return hit; } else if (r.kind === 'comply' || r.kind === 'po' || r.kind === 'cost') { if (Date.now() - hit.at < 180000) return hit; } else {
+      if (r.kind === 'mis') { if (Date.now() - hit.at < 900000) return hit; } else if (r.kind === 'comply' || r.kind === 'po' || r.kind === 'cost' || r.kind === 'md') { if (Date.now() - hit.at < 180000) return hit; } else {
       var lu = 0; try { lu = DriveApp.getFileById(r.sheetId).getLastUpdated().getTime(); } catch (e) {}
       c.put('chk_' + r.id, '1', 60);
       if (lu && lu <= hit.at) return hit; }
@@ -56,6 +56,7 @@ function regData_(r, fresh) {
   if (r.kind === 'comply') return compBuild_(r, key);
   if (r.kind === 'po') return poBuild_(r, key);
   if (r.kind === 'cost') return coBuild_(r, key);
+  if (r.kind === 'md') return mdBuild_(r, key);
   var ss = SpreadsheetApp.openById(r.sheetId), sh = ss.getSheetByName(r.tab), form = '';
   try { var fu = ss.getFormUrl(), fm = fu && fu.match(/\/forms\/d\/([-\w]+)/); if (fm) form = 'https://docs.google.com/forms/d/' + fm[1] + '/viewform'; } catch (e) {}
   var v = sh.getDataRange().getValues(), d = sh.getDataRange().getDisplayValues();
@@ -104,6 +105,7 @@ function regQuery_(me, q) {
   if (r.kind === 'comply') return compQuery_(me, r, data);
   if (r.kind === 'po') return poQuery_(me, r, data);
   if (r.kind === 'cost') return coQuery_(me, r, data);
+  if (r.kind === 'md') return mdQuery_(me, r, data);
   if (r.kind === 'mis') return { ok: true, kind: 'mis', reg: { id: r.id, title: r.title }, srcs: data.srcs.map(function (x) { var y = JSON.parse(JSON.stringify(x)); if (me.role !== 'admin') y.url = ''; return y; }), who: data.who, ev: data.ev, today: misDay_(Date.now()), at: data.at };
   if (r.kind === 'fms') return { ok: true, kind: 'fms', reg: { id: r.id, title: r.title, titleField: r.titleField, subtitleField: r.subtitleField, keyFields: list_(r.keyFields), qtyField: r.qtyField, dueField: r.statusField, sheetUrl: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '' }, form: data.form || '', key: data.key, steps: data.steps, orders: data.orders, stats: { total: data.orders.length }, rows: [], at: data.at };
   var tz = TZ, today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd'), now = Date.now();
@@ -1019,4 +1021,99 @@ function coSave_(me, q) {
 function coAlerts_(add, data, now, regId) {
   var last = data.rates.reduce(function (a, x) { return Math.max(a, x.at || 0); }, 0), days = last ? Math.floor((now - last) / 864e5) : 99;
   if (days >= 7) add('info', 'Costing', 'co_rates', 'Costing rates not updated for ' + days + ' days', 'Cable Costing · update today\'s aluminium, copper and compound rates', regId, data.rates.slice(0, 6).map(function (x) { return [x.l, 'Rs ' + x.v + '/kg', x.at]; }));
+}
+
+/* =====================================================================
+ * MD Dashboard (kind 'md'): one screen over the other registers. Reads
+ * only their cached data, so it is quick and adds no sheet reads.
+ * Day numbers are IST days (misDay_). Rows are compact arrays.
+ * ===================================================================== */
+function mdDayOf_(s) {
+  var m = String(s || '').match(/^\s*(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{2,4})/); if (!m) return 0;
+  var y = +m[3]; if (y < 100) y += 2000; return misDay_(new Date(y, +m[2] - 1, +m[1], 12).getTime());
+}
+function mdBuild_(r, key) {
+  var now = Date.now(), today = misDay_(now), from = today - 70, regs = {}, out = { kind: 'md', at: now, today: today, rows: [], err: {} };
+  registers_().forEach(function (x) { regs[x.id] = x; });
+  var get = function (id) { return regs[id] && regs[id].kind !== 'md' ? regData_(regs[id], false) : null; };
+  var num = function (v) { var n = parseFloat(String(v == null ? '' : v).replace(/,/g, '').replace(/[^0-9.\-]/g, '')); return isNaN(n) ? 0 : n; };
+  var safe = function (n, fn) { try { fn(); } catch (e) { out.err[n] = String(e && e.message || e); } };
+  var dk = function (s, ts) { var d = mdDayOf_(s); if (!d || d > today + 1 || d < today - 400) d = ts ? misDay_(ts) : 0; return d; };
+  var dict = function () { var a = [], m = {}; return { a: a, i: function (v) { v = String(v || '').replace(/\s+/g, ' ').trim() || '—'; var k = v.toLowerCase(); if (m[k] == null) { m[k] = a.length; a.push(v); } return m[k]; } }; };
+  var f = function (x, n) { return String(field_(x, n) || '').trim(); };
+
+  safe('production', function () {
+    var p = get('production'); if (!p) return; var U = dict(), S = dict(), M = dict(), O = dict(), agg = {};
+    p.rows.forEach(function (x) {
+      var d = dk(f(x, 'Date'), x.ts); if (d < from) return;
+      var k = [d, U.i(f(x, 'Unit')), S.i(f(x, 'Process stage')), M.i(f(x, 'Machine Name')), O.i(f(x, 'Operator Name'))].join('|');
+      var a = agg[k] || (agg[k] = [0, 0, 0]); a[0] += num(f(x, 'Observer Quantity (Meters)')); a[1] += num(f(x, 'Production Target (Meters)')); a[2]++;
+    });
+    out.prod = { u: U.a, s: S.a, m: M.a, o: O.a, last: p.rows.length ? p.rows[0].ts : 0, r: Object.keys(agg).map(function (k) { var a = agg[k]; return k.split('|').map(Number).concat([Math.round(a[0]), Math.round(a[1]), a[2]]); }) };
+  });
+  safe('dispatch', function () {
+    var p = get('dispatch'); if (!p) return; var P = dict(), U = dict();
+    out.disp = { p: P.a, u: U.a, last: p.rows.length ? p.rows[0].ts : 0, r: p.rows.map(function (x) { var d = dk(f(x, 'Dispatch Date'), x.ts); return d < from ? null : [d, P.i(f(x, 'Party Name')), U.i(f(x, 'Unit')), f(x, 'Product Description').slice(0, 90), f(x, 'No. of Drums / Coils /mtr.').slice(0, 30), f(x, 'Invoice No /Challan No.').slice(0, 30)]; }).filter(Boolean) };
+  });
+  safe('incoming', function () {
+    var p = get('incoming'); if (!p) return; var V = dict(), C = dict(), T = dict(), U = dict();
+    out.inc = { v: V.a, c: C.a, t: T.a, u: U.a, last: p.rows.length ? p.rows[0].ts : 0, r: p.rows.map(function (x) {
+      var d = dk(f(x, 'Entry Date'), x.ts); if (d < from) return null; var v = f(x, 'Vendor Name'); if (/^other/i.test(v)) v = f(x, 'Enter New Vendor Name (if select Other new vendor)') || v;
+      return [d, V.i(v), C.i(f(x, 'Item Category')), num(f(x, 'Quantity')), T.i(f(x, 'Unit Type')), U.i(f(x, 'Unit')), /^(yes|issue)/i.test(f(x, 'Any Quality Issue?')) ? 1 : 0, x.ts];
+    }).filter(Boolean) };
+  });
+  safe('rm-testing', function () { var p = get('rm-testing'); if (!p) return; out.rm = { last: p.rows.length ? p.rows[0].ts : 0, r: p.rows.filter(function (x) { return x.ts && misDay_(x.ts) >= from; }).map(function (x) { return [misDay_(x.ts), x.ts]; }) }; });
+  safe('qc-jobcards', function () { var p = get('qc-jobcards'); if (!p) return; out.qc = { last: p.rows.length ? p.rows[0].ts : 0, r: p.rows.filter(function (x) { return x.ts && misDay_(x.ts) >= from; }).map(function (x) { return misDay_(x.ts); }) }; });
+  safe('quotations', function () {
+    var p = get('quotations'); if (!p) return;
+    out.quo = p.rows.map(function (x) { var d = poDay_(f(x, 'Date')) || (x.ts ? misDay_(x.ts) : 0); return d < from ? null : [d, f(x, 'Customer').split(/\s{2,}|,/)[0].slice(0, 50), num(f(x, 'Total (Incl. GST)')), f(x, 'Status')]; }).filter(Boolean);
+  });
+  safe('pi-register', function () {
+    var p = get('pi-register'); if (!p) return;
+    out.pi = p.rows.map(function (x) { var d = poDay_(f(x, 'Date')) || (x.ts ? misDay_(x.ts) : 0); return d < from ? null : [d, f(x, 'Customer').slice(0, 50), num(f(x, 'Total')), num(f(x, 'Advance')), num(f(x, 'Balance')), f(x, 'Status')]; }).filter(Boolean);
+  });
+  safe('tender-orders', function () {
+    var p = get('tender-orders'); if (!p) return;
+    out.tnd = p.rows.map(function (x) { var d = dk(f(x, 'P.O. Date'), x.ts); return d < today - 400 ? null : [d, f(x, 'Client / DISCOM Name').slice(0, 50), num(f(x, 'P.O. Value ₹')), dk(f(x, 'Delivery Due Date'), 0), f(x, 'PO Number').slice(0, 40), f(x, 'Size').slice(0, 70)]; }).filter(Boolean);
+  });
+  ['tender-fms', 'crm-fms'].forEach(function (id) {
+    safe(id, function () {
+      var d = get(id); if (!d) return; var open = 0, late = 0, lateOrders = 0, done = 0;
+      d.orders.forEach(function (o) {
+        var last = o.s.length - 1; if (last < 0) return; if (o.s[last][1]) { if (o.ts && misDay_(o.ts) >= from) done++; return; } open++;
+        var n = o.s.filter(function (x) { return x[0] && !x[1] && now > x[0]; }).length; late += n; if (n) lateOrders++;
+      });
+      out[id === 'tender-fms' ? 'tfms' : 'cfms'] = { open: open, late: late, lateOrders: lateOrders, done: done };
+    });
+  });
+  safe('po-tracker', function () {
+    var id = Object.keys(regs).filter(function (k) { return regs[k].kind === 'po'; })[0]; if (!id) return; var d = get(id);
+    out.po = { reg: id, r: d.po.filter(function (p) { return !/cancel|closed|complete|hold/i.test(p.st); }).map(function (p) {
+      var pl = poPlan_(p, d.stages, d.st), ord = 0, sent = 0, nx = null;
+      d.items.forEach(function (i) { if (i.po === p.id) ord += i.q; }); d.qty.forEach(function (q) { if (q.po === p.id && q.t === 'sent') sent += q.q; });
+      d.stages.forEach(function (s) { var x = pl[s.k]; if (!nx && !x.d && !x.na) nx = [s.l, x.who, x.p]; });
+      return [p.no, p.cu, p.due, p.val, ord ? Math.round(sent / ord * 100) : 0, nx ? nx[0] : 'All steps done', nx ? nx[1] : '', nx ? nx[2] : 0];
+    }) };
+  });
+  safe('attendance', function () {
+    var a = get('attendance'); if (!a) return; var td = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd'), dow = Number(Utilities.formatDate(new Date(), TZ, 'u'));
+    var dn = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'][dow - 1], recs = a.att.filter(function (x) { return x.d === td; });
+    var due = a.emps.filter(function (e) { return e.active && !(e.off ? e.off.toLowerCase().indexOf(dn) >= 0 : dow === 7); });
+    out.att = { due: due.length, present: recs.length, late: recs.filter(function (x) { return x.late > 15; }).length, hol: a.hol.some(function (h) { return h.d === td; }) };
+  });
+  safe('weekly-mis', function () {
+    var m = get('weekly-mis'); if (!m) return;
+    var ok = {}; (m.srcs || []).forEach(function (x, i) { if (x.type === 'checklist' || x.type === 'deleg') ok[i] = 1; });
+    out.team = { w: m.who, r: m.ev.filter(function (e) { return ok[e[0]] && e[2] >= today - 35 && e[2] <= today && e[3] <= 3; }).map(function (e) { return [e[1], e[2], e[3]]; }) };
+  });
+  safe('alerts', function () {
+    out.al = (alerts_({ role: 'admin' }, false).alerts || []).filter(function (a) { return a.sev !== 'info' && a.cat !== 'System'; }).slice(0, 12).map(function (a) { return [a.sev, a.cat, a.title, a.detail, a.reg]; });
+  });
+  bigPut_(key, out, REG_TTL);
+  return out;
+}
+function mdQuery_(me, r, data) {
+  if (me.role !== 'admin') throw new Error('The MD Dashboard is for admins only.');
+  var o = JSON.parse(JSON.stringify(data)); delete o.rows; o.ok = true; o.kind = 'md'; o.reg = { id: r.id, title: r.title };
+  return o;
 }
