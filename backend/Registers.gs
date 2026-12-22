@@ -1743,3 +1743,164 @@ function ptAlerts_(add, data, now, regId, title) {
   var due = data.tasks.filter(function (t) { return !t.s && t.p === today; });
   if (late.length) { var who = {}; late.forEach(function (t) { who[t.n] = (who[t.n] || 0) + 1; }); var many = Object.keys(who).length > 1; add(late.some(function (t) { return today - t.p >= 3; }) ? 'warning' : 'info', title || 'Checklist', regId + '_late', late.length + ' task' + (late.length === 1 ? '' : 's') + ' overdue · ' + (title || 'checklist'), many ? Object.keys(who).sort(function (a, b) { return who[b] - who[a]; }).map(function (k) { return k + ' ' + who[k]; }).join(' · ') : (due.length ? due.length + ' more due today' : 'Mark them done in the Suite'), regId, late.slice(0, 8).map(function (t) { return (many ? t.n + ': ' : '') + t.t.slice(0, 60) + ' (' + dayN_(t.p) + ')'; })); }
 }
+
+
+/* =====================================================================
+ * MD Day Summary: everything that happened on one date, from every
+ * register, plus an optional short AI write-up (Google Gemini, free key
+ * kept only in Script Properties — never sent to the browser).
+ * ===================================================================== */
+var MD_AI_MODELS_ = ['gemini-flash-latest', 'gemini-2.5-flash', 'gemini-2.0-flash'];
+function mdDayFacts_(d) {
+  var now = Date.now(), today = misDay_(now), regs = {}, F = { d: d, today: today, err: {} };
+  registers_().forEach(function (x) { regs[x.id] = x; });
+  var get = function (id) { return regs[id] && ['md', 'flip', 'flow', 'pc'].indexOf(regs[id].kind) < 0 ? regData_(regs[id], false) : null; };
+  var ofKind = function (k) { return Object.keys(regs).filter(function (id) { return regs[id].kind === k; }); };
+  var num = function (v) { var n = parseFloat(String(v == null ? '' : v).replace(/,/g, '').replace(/[^0-9.\-]/g, '')); return isNaN(n) ? 0 : n; };
+  var safe = function (n, fn) { try { fn(); } catch (e) { F.err[n] = String(e && e.message || e).slice(0, 200); } };
+  var f = function (x, n) { return String(field_(x, n) || '').trim(); };
+  var dk = function (s, ts) { var x = mdDayOf_(s); if (!x || x > today + 1 || x < today - 800) x = ts ? misDay_(ts) : 0; return x; };
+  var top = function (o, n) { return Object.keys(o).map(function (k) { return [k, Math.round(o[k])]; }).sort(function (a, b) { return b[1] - a[1]; }).slice(0, n || 8); };
+  var iso = Utilities.formatDate(new Date(d * 864e5), 'UTC', 'yyyy-MM-dd');
+
+  safe('production', function () {
+    var p = get('production'); if (!p) return; var m = 0, t = 0, n = 0, pm = 0, U = {}, S = {}, M = {}, O = {}, days = {};
+    p.rows.forEach(function (x) {
+      var dd = dk(f(x, 'Date'), x.ts), q = num(f(x, 'Observer Quantity (Meters)'));
+      if (dd < d && dd >= d - 14) days[dd] = (days[dd] || 0) + q;
+      if (dd !== d) return;
+      m += q; t += num(f(x, 'Production Target (Meters)')); n++;
+      var u = f(x, 'Unit') || '—', s = f(x, 'Process stage') || '—', mc = f(x, 'Machine Name') || '—', op = f(x, 'Operator Name') || '—';
+      U[u] = (U[u] || 0) + q; S[s] = (S[s] || 0) + q; M[mc] = (M[mc] || 0) + q; O[op] = (O[op] || 0) + q;
+    });
+    var prev = Object.keys(days).map(Number).sort(function (a, b) { return b - a; })[0];
+    var vals = Object.keys(days).map(function (k) { return days[k]; }).filter(function (v) { return v > 0; });
+    F.prod = { m: Math.round(m), t: Math.round(t), n: n, units: top(U, 6), stages: top(S, 10), machines: top(M, 10), ops: top(O, 6),
+      prevDay: prev || 0, prevM: prev ? Math.round(days[prev]) : 0, avg14: vals.length ? Math.round(vals.reduce(function (a, b) { return a + b; }, 0) / vals.length) : 0 };
+  });
+  safe('dispatch', function () {
+    var p = get('dispatch'); if (!p) return;
+    F.disp = p.rows.filter(function (x) { return dk(f(x, 'Dispatch Date'), x.ts) === d; }).slice(0, 60).map(function (x) {
+      return { party: f(x, 'Party Name').slice(0, 60), item: f(x, 'Product Description').slice(0, 90), qty: f(x, 'No. of Drums / Coils /mtr.').slice(0, 30), inv: f(x, 'Invoice No /Challan No.').slice(0, 30), unit: f(x, 'Unit').slice(0, 30) };
+    });
+  });
+  safe('incoming', function () {
+    var p = get('incoming'); if (!p) return;
+    F.inc = p.rows.filter(function (x) { return dk(f(x, 'Entry Date'), x.ts) === d; }).slice(0, 60).map(function (x) {
+      var v = f(x, 'Vendor Name'); if (/^other/i.test(v)) v = f(x, 'Enter New Vendor Name (if select Other new vendor)') || v;
+      return { vendor: v.slice(0, 60), cat: f(x, 'Item Category').slice(0, 40), qty: num(f(x, 'Quantity')), ut: f(x, 'Unit Type').slice(0, 12), unit: f(x, 'Unit').slice(0, 30), issue: /^(yes|issue)/i.test(f(x, 'Any Quality Issue?')) ? 1 : 0 };
+    });
+  });
+  safe('testing', function () {
+    var a = get('rm-testing'), b = get('qc-jobcards');
+    F.test = { rm: a ? a.rows.filter(function (x) { return x.ts && misDay_(x.ts) === d; }).length : 0, qc: b ? b.rows.filter(function (x) { return x.ts && misDay_(x.ts) === d; }).length : 0 };
+  });
+  safe('sales', function () {
+    var q = get('quotations'), pi = get('pi-register'), tn = get('tender-orders'), S = { quo: [], pi: [], tnd: [] };
+    if (q) S.quo = q.rows.filter(function (x) { return (poDay_(f(x, 'Date')) || (x.ts ? misDay_(x.ts) : 0)) === d; }).slice(0, 30).map(function (x) { return { cu: f(x, 'Customer').split(/\s{2,}|,/)[0].slice(0, 50), val: num(f(x, 'Total (Incl. GST)')), st: f(x, 'Status').slice(0, 30) }; });
+    if (pi) S.pi = pi.rows.filter(function (x) { return (poDay_(f(x, 'Date')) || (x.ts ? misDay_(x.ts) : 0)) === d; }).slice(0, 30).map(function (x) { return { cu: f(x, 'Customer').slice(0, 50), val: num(f(x, 'Total')), adv: num(f(x, 'Advance')), st: f(x, 'Status').slice(0, 30) }; });
+    if (tn) S.tnd = tn.rows.filter(function (x) { return dk(f(x, 'P.O. Date'), x.ts) === d; }).slice(0, 30).map(function (x) { return { cl: f(x, 'Client / DISCOM Name').slice(0, 50), val: num(f(x, 'P.O. Value ₹')), po: f(x, 'PO Number').slice(0, 40), size: f(x, 'Size').slice(0, 70) }; });
+    F.sales = S;
+  });
+  ['tender-fms', 'crm-fms'].forEach(function (id) {
+    safe(id, function () {
+      var x = get(id); if (!x || !x.orders) return; var done = 0, due = 0, missed = 0, open = 0, late = 0;
+      x.orders.forEach(function (o) {
+        o.s.forEach(function (s) { if (s[1] && misDay_(s[1]) === d) done++; if (s[0] && misDay_(s[0]) === d) { due++; if (!s[1] && d < today || (s[1] && misDay_(s[1]) > d)) missed++; } });
+        var last = o.s.length - 1; if (last >= 0 && !o.s[last][1]) { open++; if (o.s.some(function (s) { return s[0] && !s[1] && now > s[0]; })) late++; }
+      });
+      F[id === 'tender-fms' ? 'tfms' : 'cfms'] = { done: done, due: due, missed: missed, open: open, lateOrders: late };
+    });
+  });
+  safe('ea', function () {
+    var id = ofKind('ea')[0]; if (!id) return; var x = get(id); if (!x) return; var nm = function (t) { return String(t.n).split(' - ')[0]; };
+    var given = x.tasks.filter(function (t) { return t.s !== 'X' && (t.ca ? misDay_(t.ca) === d : t.f === d); });
+    var done = x.tasks.filter(function (t) { return t.s === 'C' && t.da && misDay_(t.da) === d; });
+    var dueOpen = x.tasks.filter(function (t) { return t.s === 'P' && t.l === d; });
+    F.ea = { given: given.slice(0, 25).map(function (t) { return [nm(t), t.t.slice(0, 90)]; }), nGiven: given.length, done: done.slice(0, 25).map(function (t) { return [nm(t), t.t.slice(0, 90), t.rv]; }), nDone: done.length,
+      due: dueOpen.slice(0, 25).map(function (t) { return [nm(t), t.t.slice(0, 90)]; }), nDue: dueOpen.length, overdueNow: x.tasks.filter(function (t) { return t.s === 'P' && t.l < today; }).length };
+  });
+  safe('checklists', function () {
+    F.lists = ofKind('ptask').map(function (id) {
+      var x = get(id); if (!x) return null; var P = {};
+      x.tasks.forEach(function (t) {
+        if (t.p !== d && t.a !== d) return; var o = P[t.n] || (P[t.n] = { planned: 0, onTime: 0, late: 0, notDone: 0, other: 0, miss: [] });
+        if (t.p === d) { o.planned++; if (t.s && t.a && t.a <= d) o.onTime++; else if (t.s) o.late++; else { o.notDone++; if (o.miss.length < 6) o.miss.push(t.t.slice(0, 70)); } }
+        else if (t.s && t.a === d) o.other++;
+      });
+      return { title: regs[id].title, reg: id, people: Object.keys(P).map(function (k) { var o = P[k]; o.name = k; return o; }) };
+    }).filter(function (x) { return x && x.people.length; });
+  });
+  safe('attendance', function () {
+    var a = get('attendance'); if (!a) return;
+    var dow = new Date(d * 864e5).getUTCDay(), dn = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'][dow];
+    var recs = a.att.filter(function (x) { return x.d === iso; }), here = {}; recs.forEach(function (x) { here[x.id] = 1; });
+    var due = a.emps.filter(function (e) { return e.active && !(e.off ? e.off.toLowerCase().indexOf(dn) >= 0 : dow === 0); });
+    var hol = a.hol.filter(function (h) { return h.d === iso; })[0];
+    F.att = { hol: hol ? (hol.why || 'Holiday') : '', due: due.length, present: recs.length, late: recs.filter(function (x) { return x.late > 15; }).map(function (x) { return [x.name, x.late]; }).slice(0, 20),
+      absent: hol ? [] : due.filter(function (e) { return !here[e.id]; }).map(function (e) { return e.name; }).slice(0, 40), ot: recs.filter(function (x) { return x.ot >= 30; }).map(function (x) { return [x.name, x.ot]; }).slice(0, 12) };
+  });
+  safe('po', function () {
+    var id = ofKind('po')[0]; if (!id) return; var x = get(id); if (!x) return;
+    F.po = x.po.filter(function (p) { return p.due === d && !/cancel|closed|complete/i.test(p.st); }).slice(0, 20).map(function (p) { return { no: p.no, cu: p.cu, st: p.st }; });
+  });
+  return F;
+}
+function mdAiKey_() { return PropertiesService.getScriptProperties().getProperty('GEMINI_KEY') || ''; }
+function mdAiCall_(key, prompt, json) {
+  var props = PropertiesService.getScriptProperties(), pref = props.getProperty('GEMINI_MODEL'), models = pref ? [pref].concat(MD_AI_MODELS_.filter(function (m) { return m !== pref; })) : MD_AI_MODELS_, last = '';
+  for (var i = 0; i < models.length; i++) {
+    var body = { contents: [{ role: 'user', parts: [{ text: prompt }] }], generationConfig: { temperature: 0.3, maxOutputTokens: 1400 } };
+    if (json) body.generationConfig.responseMimeType = 'application/json';
+    var resp = UrlFetchApp.fetch('https://generativelanguage.googleapis.com/v1beta/models/' + models[i] + ':generateContent', { method: 'post', contentType: 'application/json', headers: { 'x-goog-api-key': key }, payload: JSON.stringify(body), muteHttpExceptions: true });
+    var code = resp.getResponseCode(), txt = resp.getContentText();
+    if (code === 200) {
+      var j = JSON.parse(txt), c = j.candidates && j.candidates[0], out = c && c.content && c.content.parts ? c.content.parts.map(function (p) { return p.text || ''; }).join('') : '';
+      if (out) { if (pref !== models[i]) props.setProperty('GEMINI_MODEL', models[i]); return out; }
+      last = 'Empty answer from Gemini'; continue;
+    }
+    var msg = ''; try { msg = JSON.parse(txt).error.message; } catch (e) { msg = txt.slice(0, 160); }
+    if (code === 404 || /not found|not supported/i.test(msg)) { last = msg; continue; }
+    if (code === 400 && /API key/i.test(msg)) throw new Error('The Gemini key is not valid. Paste a new key.');
+    if (code === 429) throw new Error('Gemini free limit reached for now. Try again in a few minutes.');
+    throw new Error('Gemini: ' + msg.slice(0, 160));
+  }
+  throw new Error('Gemini: ' + (last || 'no model available').slice(0, 160));
+}
+function mdAiSummary_(F, lang, fresh) {
+  var key = mdAiKey_(); if (!key) return null;
+  var slim = JSON.parse(JSON.stringify(F)); delete slim.err;
+  var hash = Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, JSON.stringify(slim) + lang)).slice(0, 22), ck = 'mdai_' + hash, c = CacheService.getScriptCache();
+  if (!fresh) { var hit = c.get(ck); if (hit) return JSON.parse(hit); }
+  var dateTxt = Utilities.formatDate(new Date(F.d * 864e5), 'UTC', 'EEEE, d MMMM yyyy');
+  var prompt = 'You are the executive assistant of the Managing Director of Hyphen Cables Pvt. Ltd., an LT power cable manufacturer in India (units, machines, raw material like copper/aluminium/PVC, dispatch to clients, government tenders, CRM orders).\n' +
+    'Write a quick summary of ' + dateTxt + (F.d === F.today ? ' (today, so the day may not be over yet)' : '') + ' for the MD, using ONLY the JSON data below. Never invent numbers, names or events. If a section has no data, do not mention it, unless its absence is itself a concern (for example no production entry on a working day).\n' +
+    'Quantities: production in metres; money in Indian rupees (write like Rs 4.2 lakh / Rs 1.3 crore).\n' +
+    (lang === 'hi' ? 'Write in simple Hinglish (Hindi in Roman script mixed with common English business words), like a WhatsApp message to the boss. Do not add "ji" after staff names.\n' : 'Write in simple, plain business English.\n') +
+    'Return JSON only: {"headline": one sentence, max 20 words, the most important thing of the day; "highlights": 3 to 6 short bullet strings with numbers; "concerns": 0 to 5 short bullet strings about problems, delays, missed tasks, quality issues, absent staff; "actions": 0 to 4 short follow-ups the MD could ask for tomorrow; "score": a whole number 1-10 for how the day went overall}.\n' +
+    'Data:\n' + JSON.stringify(slim);
+  var txt = mdAiCall_(key, prompt, true), out;
+  try { out = JSON.parse(txt.replace(/^```(json)?|```$/g, '').trim()); } catch (e) { out = { headline: '', highlights: [txt.slice(0, 600)], concerns: [], actions: [] }; }
+  ['highlights', 'concerns', 'actions'].forEach(function (k) { out[k] = (Array.isArray(out[k]) ? out[k] : []).map(function (s) { return String(s).slice(0, 300); }).slice(0, 7); });
+  out.headline = String(out.headline || '').slice(0, 240); out.score = Math.max(0, Math.min(10, parseInt(out.score, 10) || 0)); out.at = Date.now(); out.lang = lang;
+  c.put(ck, JSON.stringify(out), 21600);
+  return out;
+}
+function mdDay_(me, q) {
+  var r = regFor_(me, q.id); if (r.kind !== 'md') throw new Error('Not the MD Dashboard.');
+  var today = misDay_(Date.now()), d = parseInt(q.d, 10) || today;
+  if (d > today) d = today; if (d < today - 730) throw new Error('Choose a date in the last 2 years.');
+  var F = mdDayFacts_(d), out = { ok: true, d: d, today: today, facts: F, aiOn: !!mdAiKey_(), admin: me.role === 'admin', ai: null, aiErr: '' };
+  if (q.ai !== false && out.aiOn) { try { out.ai = mdAiSummary_(F, q.lang === 'hi' ? 'hi' : 'en', !!q.fresh); } catch (e) { out.aiErr = String(e.message || e); } }
+  return out;
+}
+function mdAiKeySave_(me, q) {
+  if (me.role !== 'admin') throw new Error('Only an admin can connect Gemini.');
+  var props = PropertiesService.getScriptProperties();
+  if (q.remove) { props.deleteProperty('GEMINI_KEY'); props.deleteProperty('GEMINI_MODEL'); log_(me.name, 'Removed Gemini key'); return { ok: true, aiOn: false, msg: 'Gemini disconnected' }; }
+  var key = String(q.key || '').trim();
+  if (!/^[A-Za-z0-9_\-]{30,60}$/.test(key)) throw new Error('That does not look like a Gemini API key. It usually starts with "AIza".');
+  mdAiCall_(key, 'Reply with the single word OK.', false);
+  props.setProperty('GEMINI_KEY', key); log_(me.name, 'Connected Gemini key');
+  return { ok: true, aiOn: true, msg: 'Gemini connected' };
+}
