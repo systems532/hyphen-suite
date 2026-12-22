@@ -43,7 +43,7 @@ function regData_(r, fresh) {
     if (hit) {
       // Cheap change check (at most once a minute): reload only if the sheet was edited after our copy.
       if (Date.now() - hit.at < 120000 || c.get('chk_' + r.id)) return hit;
-      if (r.kind === 'mis') { if (Date.now() - hit.at < 900000) return hit; } else if (r.kind === 'comply' || r.kind === 'po' || r.kind === 'cost' || r.kind === 'md') { if (Date.now() - hit.at < 180000) return hit; } else {
+      if (r.kind === 'mis') { if (Date.now() - hit.at < 900000) return hit; } else if (r.kind === 'comply' || r.kind === 'po' || r.kind === 'cost' || r.kind === 'md' || r.kind === 'pc') { if (Date.now() - hit.at < 180000) return hit; } else {
       var lu = 0; try { lu = DriveApp.getFileById(r.sheetId).getLastUpdated().getTime(); } catch (e) {}
       c.put('chk_' + r.id, '1', 60);
       if (lu && lu <= hit.at) return hit; }
@@ -57,6 +57,7 @@ function regData_(r, fresh) {
   if (r.kind === 'po') return poBuild_(r, key);
   if (r.kind === 'cost') return coBuild_(r, key);
   if (r.kind === 'md') return mdBuild_(r, key);
+  if (r.kind === 'pc') return pcBuild_(r, key);
   var ss = SpreadsheetApp.openById(r.sheetId), sh = ss.getSheetByName(r.tab), form = '';
   try { var fu = ss.getFormUrl(), fm = fu && fu.match(/\/forms\/d\/([-\w]+)/); if (fm) form = 'https://docs.google.com/forms/d/' + fm[1] + '/viewform'; } catch (e) {}
   var v = sh.getDataRange().getValues(), d = sh.getDataRange().getDisplayValues();
@@ -106,6 +107,7 @@ function regQuery_(me, q) {
   if (r.kind === 'po') return poQuery_(me, r, data);
   if (r.kind === 'cost') return coQuery_(me, r, data);
   if (r.kind === 'md') return mdQuery_(me, r, data);
+  if (r.kind === 'pc') return pcQuery_(me, r, data);
   if (r.kind === 'mis') return { ok: true, kind: 'mis', reg: { id: r.id, title: r.title }, srcs: data.srcs.map(function (x) { var y = JSON.parse(JSON.stringify(x)); if (me.role !== 'admin') y.url = ''; return y; }), who: data.who, ev: data.ev, today: misDay_(Date.now()), at: data.at };
   if (r.kind === 'fms') return { ok: true, kind: 'fms', reg: { id: r.id, title: r.title, titleField: r.titleField, subtitleField: r.subtitleField, keyFields: list_(r.keyFields), qtyField: r.qtyField, dueField: r.statusField, sheetUrl: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '' }, form: data.form || '', key: data.key, steps: data.steps, orders: data.orders, stats: { total: data.orders.length }, rows: [], at: data.at };
   var tz = TZ, today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd'), now = Date.now();
@@ -480,6 +482,8 @@ function alerts_(me, fresh) {
   Object.keys(regs).forEach(function (id) { if (regs[id].kind === 'comply') safe(regs[id].title, function () { compAlerts_(add, data(id), now, id); }); });
   // 7. PO Tracker: overdue steps, deliveries due, BG expiry, new POs.
   Object.keys(regs).forEach(function (id) { if (regs[id].kind === 'po') safe(regs[id].title, function () { poAlerts_(add, data(id), now, id); }); });
+  // 10. PC Daily Tracker: report due by 5 PM, old pending items.
+  Object.keys(regs).forEach(function (id) { if (regs[id].kind === 'pc') safe(regs[id].title, function () { pcAlerts_(add, data(id), now, id); }); });
   // 9. Security: admin sign-ins from a new device.
   safe('security', function () { secAlerts_(add, now); });
   // 8. Costing: material rates not updated for a week.
@@ -1035,7 +1039,7 @@ function mdDayOf_(s) {
 function mdBuild_(r, key) {
   var now = Date.now(), today = misDay_(now), from = today - 70, regs = {}, out = { kind: 'md', at: now, today: today, rows: [], err: {} };
   registers_().forEach(function (x) { regs[x.id] = x; });
-  var get = function (id) { return regs[id] && regs[id].kind !== 'md' ? regData_(regs[id], false) : null; };
+  var get = function (id) { return regs[id] && ['md', 'pc'].indexOf(regs[id].kind) < 0 ? regData_(regs[id], false) : null; };
   var num = function (v) { var n = parseFloat(String(v == null ? '' : v).replace(/,/g, '').replace(/[^0-9.\-]/g, '')); return isNaN(n) ? 0 : n; };
   var safe = function (n, fn) { try { fn(); } catch (e) { out.err[n] = String(e && e.message || e); } };
   var dk = function (s, ts) { var d = mdDayOf_(s); if (!d || d > today + 1 || d < today - 400) d = ts ? misDay_(ts) : 0; return d; };
@@ -1116,4 +1120,201 @@ function mdQuery_(me, r, data) {
   if (me.role !== 'admin') throw new Error('The MD Dashboard is for admins only.');
   var o = JSON.parse(JSON.stringify(data)); delete o.rows; o.ok = true; o.kind = 'md'; o.reg = { id: r.id, title: r.title };
   return o;
+}
+
+/* =====================================================================
+ * PC Daily Tracker (kind 'pc'): the Process Coordinator's day — fixed
+ * duties with live hints from the other registers, pending items (bill
+ * not received, short quantity...) kept open until resolved, and a daily
+ * report submitted by 5 PM. Data: PC_Tasks, PC_Daily, PC_Reports,
+ * PC_Issues, PC_Log in the tracker's own sheet.
+ * ===================================================================== */
+PO_T_.PC_Tasks = ['id', 'title', 'group', 'detail', 'deadline', 'order', 'active'];
+PO_T_.PC_Daily = ['date', 'task', 'status', 'count', 'people', 'remark', 'by', 'at'];
+PO_T_.PC_Reports = ['date', 'submittedAt', 'by', 'late', 'note', 'updatedAt', 'snap'];
+PO_T_.PC_Issues = ['id', 'opened', 'group', 'type', 'party', 'ref', 'material', 'detail', 'owner', 'status', 'closed', 'closedBy', 'closeNote', 'by', 'at'];
+PO_T_.PC_Log = ['at', 'user', 'action', 'detail'];
+var PC_SEED_ = [
+  ['checklist', 'Check the checklist and remind pending tasks', 'checklist', 'See whose checklist tasks are past the planned time, call or message them, and confirm the ones that are done.', 'Daily'],
+  ['crm', 'Check CRM FMS and remind pending steps', 'crm', 'Every overdue step in the CRM FMS: message the doer first, call if it is still not done.', 'Daily'],
+  ['tender', 'Check Tender FMS and remind pending steps', 'tender', 'Every overdue step in the Tender Order FMS: message the doer first, call if it is still not done.', 'Daily'],
+  ['incoming', 'Check the incoming group', 'incoming', 'Invoice vs quantity, counting, weight, unloading photos/video, vehicle number photo, checklist. Anything missing goes to Pending items.', 'As material arrives'],
+  ['dispatch', 'Check the dispatch group', 'dispatch', 'Loading photo, material photo, material matches the bill, invoice generated.', 'Every dispatch'],
+  ['inprocess', 'Check the in-process group', 'inprocess', 'All testing sheets / job cards posted for the day.', 'By evening'],
+  ['rmtest', 'Check the raw material testing group', 'rmtest', 'Every incoming raw material lot tested by the next day (D+1), result written.', 'D+1'],
+  ['production', 'Check the production record is updated', 'production', 'Yesterday\'s production record posted and entered.', 'By 11:00 AM'],
+  ['accounts', 'Check the accounts group checklist', 'accounts', 'Evening accounts checklist posted; Busy updated.', 'Next day'],
+  ['other', 'Other work done today', 'other', 'Anything else you did today.', '']
+];
+var PC_DUE_H_ = 17; // report due by 5 PM IST
+function pcSeed_(ss) { var sh = poSheet_(ss, 'PC_Tasks'); PC_SEED_.forEach(function (t, i) { sh.appendRow([t[0], t[1], t[2], t[3], t[4], i + 1, 'Yes']); }); }
+function pcBuild_(r, key) {
+  var ss = SpreadsheetApp.openById(r.sheetId), now = Date.now();
+  ['PC_Tasks', 'PC_Daily', 'PC_Reports', 'PC_Issues', 'PC_Log'].forEach(function (n) { poSheet_(ss, n); });
+  if (!poRows_(ss, 'PC_Tasks').length) pcSeed_(ss);
+  var s = function (v, n) { return String(v == null ? '' : v).slice(0, n || 500); };
+  var data = {
+    kind: 'pc', at: now, rows: [],
+    tasks: poRows_(ss, 'PC_Tasks').filter(function (x) { return x.id && !/^n/i.test(String(x.active)); }).map(function (x) { return { id: String(x.id), t: s(x.title, 120), g: String(x.group || 'other'), d: s(x.detail, 300), dl: s(x.deadline, 40), o: Number(x.order) || 0 }; }).sort(function (a, b) { return a.o - b.o; }),
+    daily: poRows_(ss, 'PC_Daily').filter(function (x) { return x.date && x.task; }).map(function (x) { return [Number(x.date), String(x.task), s(x.status, 20), Number(x.count) || 0, s(x.people, 200), s(x.remark, 600), s(x.by, 60), Number(x.at) || 0]; }),
+    reports: poRows_(ss, 'PC_Reports').filter(function (x) { return x.date; }).map(function (x) { var sn = null; try { sn = JSON.parse(x.snap || 'null'); } catch (e) {} return { d: Number(x.date), at: Number(x.submittedAt) || 0, by: s(x.by, 60), late: /^y|true/i.test(String(x.late)), note: s(x.note, 800), up: Number(x.updatedAt) || 0, snap: sn }; }),
+    issues: poRows_(ss, 'PC_Issues').filter(function (x) { return x.id; }).map(function (x) { return { id: String(x.id), o: Number(x.opened) || 0, g: s(x.group, 20), t: s(x.type, 80), p: s(x.party, 120), ref: s(x.ref, 80), m: s(x.material, 120), d: s(x.detail, 600), w: s(x.owner, 60), st: /^res|clos|done/i.test(String(x.status)) ? 'Resolved' : 'Open', c: Number(x.closed) || 0, cb: s(x.closedBy, 60), cn: s(x.closeNote, 400), by: s(x.by, 60), at: Number(x.at) || 0 }; })
+  };
+  bigPut_(key, data, REG_TTL);
+  return data;
+}
+/** Live hints for each duty, read from the other registers' cached data. Cached 2 min. */
+function pcHints_() {
+  var c = CacheService.getScriptCache(), hit = c.get('pc_hints'); if (hit) return JSON.parse(hit);
+  var now = Date.now(), today = misDay_(now), regs = {}, out = { at: now, err: {} };
+  registers_().forEach(function (x) { regs[x.id] = x; });
+  var get = function (id) { return regs[id] && ['md', 'pc'].indexOf(regs[id].kind) < 0 ? regData_(regs[id], false) : null; };
+  var f = function (x, n) { return String(field_(x, n) || '').trim(); };
+  var safe = function (n, fn) { try { fn(); } catch (e) { out.err[n] = String(e && e.message || e); } };
+  var dk = function (s, ts) { var d = mdDayOf_(s); if (!d || d > today + 1 || d < today - 400) d = ts ? misDay_(ts) : 0; return d; };
+  var key = function (s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '').replace(/^0+/, ''); };
+  var hasPh = function (x, re) { return x.ph.some(function (p) { return re.test(p.g); }); };
+  safe('checklist', function () {
+    var m = get('weekly-mis'); if (!m) return; var ok = {}; (m.srcs || []).forEach(function (x, i) { if (x.type === 'checklist') ok[i] = 1; });
+    var items = m.ev.filter(function (e) { return ok[e[0]] && e[3] === 2 && e[2] <= today && e[2] >= today - 30; }).map(function (e) { return [m.who[e[1]], e[4], today - e[2]]; }).sort(function (a, b) { return b[2] - a[2]; });
+    out.checklist = { n: items.length, items: items.slice(0, 40) };
+  });
+  [['crm', 'crm-fms'], ['tender', 'tender-fms']].forEach(function (p) {
+    safe(p[0], function () {
+      var d = get(p[1]); if (!d) return; var items = [];
+      d.orders.forEach(function (o) {
+        var last = o.s.length - 1; if (last < 0 || o.s[last][1]) return;
+        o.s.forEach(function (x, i) { if (x[0] && !x[1] && now > x[0]) { var st = d.steps[i + 1] || {}; items.push([String(o.f[d.key] || ('Row ' + o.n)) + (field_(o, regs[p[1]].titleField) ? ' · ' + field_(o, regs[p[1]].titleField) : ''), st.name || 'Step', st.who || '', Math.floor((now - x[0]) / 864e5)]); } });
+      });
+      items.sort(function (a, b) { return b[3] - a[3]; }); out[p[0]] = { n: items.length, items: items.slice(0, 40) };
+    });
+  });
+  safe('incoming', function () {
+    var p = get('incoming'); if (!p) return; var items = [];
+    p.rows.forEach(function (x) {
+      var d = dk(f(x, 'Entry Date'), x.ts); if (d < today - 2) return; var fl = [];
+      if (!hasPh(x, /bill|invoice/i)) fl.push('Bill photo missing');
+      if (!hasPh(x, /truck|weigh|unload/i)) fl.push('Truck / weighment / unloading photos missing');
+      if (!f(x, 'Invoice Number')) fl.push('Invoice number blank');
+      if (/^(yes|issue)/i.test(f(x, 'Any Quality Issue?'))) fl.push('Quality issue reported');
+      var v = f(x, 'Vendor Name'); if (/^other/i.test(v)) v = f(x, 'Enter New Vendor Name (if select Other new vendor)') || v;
+      items.push([d, v, f(x, 'Item Category'), (f(x, 'Quantity') + ' ' + f(x, 'Unit Type')).trim(), f(x, 'Invoice Number'), fl, f(x, 'Unit')]);
+    });
+    out.incoming = { today: items.filter(function (x) { return x[0] === today; }).length, n: items.filter(function (x) { return x[5].length; }).length, items: items.slice(0, 40) };
+  });
+  safe('rmtest', function () {
+    var inc = get('incoming'), rm = get('rm-testing'); if (!inc || !rm) return; var tested = {};
+    rm.rows.forEach(function (x) { var k = key(f(x, 'Invoice/Challan No.')); if (k) tested[k] = 1; });
+    var items = [];
+    inc.rows.forEach(function (x) {
+      var d = dk(f(x, 'Entry Date'), x.ts), cat = f(x, 'Item Category'); if (d < today - 6 || d > today) return;
+      if (!/pvc|xlpe|\bld\b|ld |compound|st ?-?2|black/i.test(cat) || /wire|rod|drum|button|gi\b|copper|alu/i.test(cat)) return;
+      if (tested[key(f(x, 'Invoice Number'))]) return;
+      var v = f(x, 'Vendor Name'); if (/^other/i.test(v)) v = f(x, 'Enter New Vendor Name (if select Other new vendor)') || v;
+      items.push([d, v, cat, f(x, 'Invoice Number'), today - d]);
+    });
+    out.rmtest = { n: items.filter(function (x) { return x[4] >= 1; }).length, items: items };
+  });
+  safe('dispatch', function () {
+    var p = get('dispatch'); if (!p) return; var items = [];
+    p.rows.forEach(function (x) {
+      var d = dk(f(x, 'Dispatch Date'), x.ts); if (d < today - 2) return; var party = f(x, 'Party Name'); if (/^h\s*-?\s*1210$/i.test(party.replace(/\s/g, ''))) return; var fl = [];
+      if (!hasPh(x, /loading/i)) fl.push('Loading photo missing');
+      if (!hasPh(x, /bill|slip/i)) fl.push('Bill / slip photo missing');
+      if (!f(x, 'Invoice No /Challan No.')) fl.push('Invoice / challan number blank');
+      items.push([d, party, f(x, 'Product Description').slice(0, 80), f(x, 'Invoice No /Challan No.'), fl]);
+    });
+    out.dispatch = { today: items.filter(function (x) { return x[0] === today; }).length, n: items.filter(function (x) { return x[4].length; }).length, items: items.slice(0, 40) };
+  });
+  safe('inprocess', function () {
+    var dis = get('dispatch'), qc = get('qc-jobcards'); if (!dis || !qc) return; var have = {};
+    qc.rows.forEach(function (x) { var k = key(f(x, 'Our Sales Invoice No. (if already generated)')); if (k) have[k] = 1; });
+    var items = [];
+    dis.rows.forEach(function (x) {
+      var d = dk(f(x, 'Dispatch Date'), x.ts), party = f(x, 'Party Name'), prod = f(x, 'Product Description'), inv = f(x, 'Invoice No /Challan No.');
+      if (d < today - 6 || /^h\s*-?\s*1210$/i.test(party.replace(/\s/g, '')) || /scrap|sample|compound|strip|wire\b|gross/i.test(prod) || /sample/i.test(party) || !/^\d/.test(inv)) return;
+      if (have[key(inv)]) return; items.push([d, party, prod.slice(0, 80), inv, today - d]);
+    });
+    out.inprocess = { n: items.length, items: items, last: qc.rows.length ? qc.rows[0].ts : 0 };
+  });
+  safe('production', function () {
+    var p = get('production'); if (!p) return; var by = {};
+    p.rows.forEach(function (x) { var d = dk(f(x, 'Date'), x.ts); if (d >= today - 7) { var o = by[d] || (by[d] = { n: 0, m: 0, u: {} }); o.n++; o.m += Number(String(f(x, 'Observer Quantity (Meters)')).replace(/[^0-9.]/g, '')) || 0; o.u[f(x, 'Unit') || '—'] = 1; } });
+    var yd = today - 1; while (yd > today - 4 && !by[yd] && new Date(yd * 864e5).getUTCDay() === 0) yd--;
+    out.production = { yday: yd, n: (by[yd] || {}).n || 0, m: Math.round((by[yd] || {}).m || 0), units: Object.keys((by[yd] || {}).u || {}), todayN: (by[today] || {}).n || 0, last: p.rows.length ? p.rows[0].ts : 0 };
+  });
+  safe('accounts', function () {
+    var p = get('accounts-checklist'); if (!p) return; var r0 = p.rows.filter(function (x) { return x.ts && misDay_(x.ts) >= today - 1; });
+    var busy = p.rows.filter(function (x) { return x.ts > now - 7 * 864e5 && /^no/i.test(f(x, 'Sales Invoices Updated in Busy?')); }).length;
+    out.accounts = { n: r0.length, last: p.rows.length ? p.rows[0].ts : 0, busyNo: busy, by: r0.length ? f(r0[0], 'Form Submited By') : '' };
+  });
+  try { c.put('pc_hints', JSON.stringify(out), 120); } catch (e) {}
+  return out;
+}
+function pcQuery_(me, r, data) {
+  var o = JSON.parse(JSON.stringify(data)); delete o.rows;
+  o.ok = true; o.kind = 'pc'; o.reg = { id: r.id, title: r.title }; o.today = misDay_(Date.now()); o.me = me.name; o.admin = me.role === 'admin';
+  o.sheetUrl = me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '';
+  o.hints = pcHints_(); o.dueH = PC_DUE_H_;
+  o.people = rows_('Users').filter(function (u) { return truthy_(u.active) && u.name; }).map(function (u) { return String(u.name); });
+  try { var sm = staff_((scoreOpts_(registers_().filter(function (x) { return x.kind === 'po'; })[0] || {})).staff); if (sm && sm.on && sm.on.length) o.people = sm.on.slice(); } catch (e) {}
+  o.people.sort();
+  return o;
+}
+function pcSave_(me, q) {
+  var r = regFor_(me, q.id); if (r.kind !== 'pc') throw new Error('Not the PC tracker.');
+  var lock = LockService.getScriptLock(); lock.waitLock(20000);
+  try {
+    var ss = SpreadsheetApp.openById(r.sheetId), key = 'reg_' + r.id, now = new Date(), today = misDay_(now.getTime()), op = q.op, f = q.f || {}, msg = '', res = { ok: true };
+    var txt = function (v, n) { return String(v == null ? '' : v).replace(/[\u0000-\u0008]/g, '').trim().slice(0, n || 200); };
+    var put = function (name, match, obj) {
+      var sh = poSheet_(ss, name), head = PO_T_[name], hit = match ? poRows_(ss, name).filter(match)[0] : null;
+      var cur = hit ? sh.getRange(hit._r, 1, 1, head.length).getValues()[0] : head.map(function () { return ''; });
+      var row = head.map(function (k, i) { return obj.hasOwnProperty(k) && obj[k] !== undefined ? obj[k] : cur[i]; });
+      if (hit) sh.getRange(hit._r, 1, 1, head.length).setValues([row]); else sh.appendRow(row);
+      return hit;
+    };
+    var day = Number(f.d) || today, admin = me.role === 'admin';
+    var dayOk = function () { if (day > today) throw new Error('That date is in the future.'); if (!admin && day < today - 3) throw new Error('Only the last 3 days can be changed. Ask an admin for older dates.'); };
+    if (op === 'day') {
+      dayOk(); var tk = txt(f.t, 40); if (!tk) throw new Error('Choose a task.');
+      var stv = ['Done', 'Issue', 'Not done', 'N/A', ''].indexOf(txt(f.s, 20)) >= 0 ? txt(f.s, 20) : 'Done';
+      put('PC_Daily', function (y) { return Number(y.date) === day && String(y.task) === tk; }, { date: poDate_(day), task: tk, status: stv, count: Math.max(0, Math.min(999, Number(f.n) || 0)), people: txt(f.p, 200), remark: txt(f.r, 600), by: me.name, at: now });
+      msg = 'Saved';
+    } else if (op === 'submit') {
+      dayOk(); var ex = poRows_(ss, 'PC_Reports').filter(function (y) { return Number(y.date) === day; })[0];
+      var dueAt = new Date(day * 864e5 + (PC_DUE_H_ - 5.5) * 3600e3).getTime();
+      var first = ex && ex.submittedAt ? Number(ex.submittedAt) : now.getTime();
+      var snap = ''; try { var h = pcHints_(); var hp = h.production, ha = h.accounts; snap = JSON.stringify({ c: { checklist: (h.checklist || {}).n, crm: (h.crm || {}).n, tender: (h.tender || {}).n, incoming: (h.incoming || {}).n, dispatch: (h.dispatch || {}).n, inprocess: (h.inprocess || {}).n, rmtest: (h.rmtest || {}).n, production: hp ? (hp.n ? 0 : 1) : null, accounts: ha ? (ha.n ? 0 : 1) + (ha.busyNo ? 1 : 0) : null } }).slice(0, 40000); } catch (e) {}
+      put('PC_Reports', function (y) { return Number(y.date) === day; }, { date: poDate_(day), submittedAt: new Date(first), by: (ex && ex.by) || me.name, late: first > dueAt ? 'Yes' : 'No', note: txt(f.note, 800), updatedAt: now, snap: ex && ex.snap ? ex.snap : snap });
+      msg = ex ? 'Report updated' : (now.getTime() > dueAt ? 'Report submitted (after 5 PM)' : 'Report submitted on time');
+      try { CacheService.getScriptCache().remove('alerts'); } catch (e) {}
+    } else if (op === 'issue') {
+      var id = txt(f.id, 40), isNew = !id; if (isNew) id = 'i' + now.getTime().toString(36);
+      if (!txt(f.t, 80)) throw new Error('Choose what is pending.');
+      put('PC_Issues', isNew ? null : function (y) { return String(y.id) === id; }, { id: id, opened: poDate_(Number(f.o) || today), group: txt(f.g, 20) || 'other', type: txt(f.t, 80), party: txt(f.p, 120), ref: txt(f.ref, 80), material: txt(f.m, 120), detail: txt(f.dt, 600), owner: txt(f.w, 60), status: isNew ? 'Open' : undefined, by: isNew ? me.name : undefined, at: now });
+      res.issueId = id; msg = isNew ? 'Added to pending items' : 'Pending item updated';
+    } else if (op === 'close' || op === 'reopen') {
+      var iid = txt(f.id, 40), hit0 = poRows_(ss, 'PC_Issues').filter(function (y) { return String(y.id) === iid; })[0]; if (!hit0) throw new Error('Item not found.');
+      if (op === 'close') put('PC_Issues', function (y) { return String(y.id) === iid; }, { status: 'Resolved', closed: poDate_(Number(f.c) || today), closedBy: me.name, closeNote: txt(f.cn, 400), at: now });
+      else put('PC_Issues', function (y) { return String(y.id) === iid; }, { status: 'Open', closed: '', closedBy: '', closeNote: '', at: now });
+      msg = op === 'close' ? 'Marked as received / resolved' : 'Opened again';
+    } else if (op === 'task') {
+      if (!admin) throw new Error('Only an admin can change the task list.');
+      var tid = txt(f.id, 40) || ('t' + now.getTime().toString(36)); if (!txt(f.t, 120)) throw new Error('Task name is required.');
+      put('PC_Tasks', function (y) { return String(y.id) === tid; }, { id: tid, title: txt(f.t, 120), group: txt(f.g, 20) || 'other', detail: txt(f.dt, 300), deadline: txt(f.dl, 40), order: Number(f.o) || 50, active: f.off ? 'No' : 'Yes' });
+      msg = f.off ? 'Task removed from the list' : 'Task saved';
+    } else throw new Error('Unknown action.');
+    try { poSheet_(ss, 'PC_Log').appendRow([now, me.name, op, txt(JSON.stringify(f), 300)]); } catch (e) {}
+    CacheService.getScriptCache().remove(key + '_n');
+    var data = pcBuild_(r, key), out = pcQuery_(me, r, data); out.msg = msg; out.issueId = res.issueId; return out;
+  } finally { lock.releaseLock(); }
+}
+function pcAlerts_(add, data, now, regId) {
+  var today = misDay_(now), dow = new Date(today * 864e5).getUTCDay(), hr = Number(Utilities.formatDate(new Date(now), TZ, 'H')) + Number(Utilities.formatDate(new Date(now), TZ, 'm')) / 60;
+  var rep = {}; data.reports.forEach(function (x) { rep[x.d] = x; });
+  if (dow !== 0 && hr >= PC_DUE_H_ + 0.25 && !rep[today]) add('warning', 'PC report', 'pc_due', 'PC report not submitted yet today', 'Due by 5:00 PM · PC Daily Tracker', regId);
+  var yd = today - 1; if (new Date(yd * 864e5).getUTCDay() === 0) yd--; if (!rep[yd] && data.reports.length) add('info', 'PC report', 'pc_miss_' + yd, 'No PC report for ' + dayN_(yd), 'PC Daily Tracker', regId);
+  var old = data.issues.filter(function (x) { return x.st === 'Open' && x.o && today - x.o >= 3; }).sort(function (a, b) { return a.o - b.o; });
+  if (old.length) add(old.some(function (x) { return today - x.o >= 7; }) ? 'warning' : 'info', 'PC report', 'pc_open', old.length + ' pending item' + (old.length === 1 ? '' : 's') + ' open for 3+ days', 'Bills not received, short quantity etc. · PC Daily Tracker', regId, old.slice(0, 8).map(function (x) { return [x.t + (x.p ? ' · ' + x.p : ''), (x.ref ? x.ref + ' · ' : '') + 'open ' + (today - x.o) + ' days', 0]; }));
 }
