@@ -43,7 +43,7 @@ function regData_(r, fresh) {
     if (hit) {
       // Cheap change check (at most once a minute): reload only if the sheet was edited after our copy.
       if (Date.now() - hit.at < 120000 || c.get('chk_' + r.id)) return hit;
-      if (r.kind === 'mis') { if (Date.now() - hit.at < 900000) return hit; } else if (r.kind === 'comply' || r.kind === 'po' || r.kind === 'cost' || r.kind === 'md' || r.kind === 'pc' || r.kind === 'flip') { if (Date.now() - hit.at < 180000) return hit; } else {
+      if (r.kind === 'mis') { if (Date.now() - hit.at < 900000) return hit; } else if (r.kind === 'comply' || r.kind === 'po' || r.kind === 'cost' || r.kind === 'md' || r.kind === 'pc' || r.kind === 'flip' || r.kind === 'flow') { if (Date.now() - hit.at < 180000) return hit; } else {
       var lu = 0; try { lu = DriveApp.getFileById(r.sheetId).getLastUpdated().getTime(); } catch (e) {}
       c.put('chk_' + r.id, '1', 60);
       if (lu && lu <= hit.at) return hit; }
@@ -59,6 +59,7 @@ function regData_(r, fresh) {
   if (r.kind === 'md') return mdBuild_(r, key);
   if (r.kind === 'pc') return pcBuild_(r, key);
   if (r.kind === 'flip') return flipBuild_(r, key);
+  if (r.kind === 'flow') return flowBuild_(r, key);
   var ss = SpreadsheetApp.openById(r.sheetId), sh = ss.getSheetByName(r.tab), form = '';
   try { var fu = ss.getFormUrl(), fm = fu && fu.match(/\/forms\/d\/([-\w]+)/); if (fm) form = 'https://docs.google.com/forms/d/' + fm[1] + '/viewform'; } catch (e) {}
   var v = sh.getDataRange().getValues(), d = sh.getDataRange().getDisplayValues();
@@ -110,6 +111,7 @@ function regQuery_(me, q) {
   if (r.kind === 'md') return mdQuery_(me, r, data);
   if (r.kind === 'pc') return pcQuery_(me, r, data);
   if (r.kind === 'flip') return flipQuery_(me, r, data);
+  if (r.kind === 'flow') return flowQuery_(me, r, data);
   if (r.kind === 'mis') return { ok: true, kind: 'mis', reg: { id: r.id, title: r.title }, srcs: data.srcs.map(function (x) { var y = JSON.parse(JSON.stringify(x)); if (me.role !== 'admin') y.url = ''; return y; }), who: data.who, ev: data.ev, today: misDay_(Date.now()), at: data.at };
   if (r.kind === 'fms') return { ok: true, kind: 'fms', reg: { id: r.id, title: r.title, titleField: r.titleField, subtitleField: r.subtitleField, keyFields: list_(r.keyFields), qtyField: r.qtyField, dueField: r.statusField, sheetUrl: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '' }, form: data.form || '', key: data.key, steps: data.steps, orders: data.orders, stats: { total: data.orders.length }, rows: [], at: data.at };
   var tz = TZ, today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd'), now = Date.now();
@@ -1041,7 +1043,7 @@ function mdDayOf_(s) {
 function mdBuild_(r, key) {
   var now = Date.now(), today = misDay_(now), from = today - 70, regs = {}, out = { kind: 'md', at: now, today: today, rows: [], err: {} };
   registers_().forEach(function (x) { regs[x.id] = x; });
-  var get = function (id) { return regs[id] && ['md', 'pc', 'flip'].indexOf(regs[id].kind) < 0 ? regData_(regs[id], false) : null; };
+  var get = function (id) { return regs[id] && ['md', 'pc', 'flip', 'flow'].indexOf(regs[id].kind) < 0 ? regData_(regs[id], false) : null; };
   var num = function (v) { var n = parseFloat(String(v == null ? '' : v).replace(/,/g, '').replace(/[^0-9.\-]/g, '')); return isNaN(n) ? 0 : n; };
   var safe = function (n, fn) { try { fn(); } catch (e) { out.err[n] = String(e && e.message || e); } };
   var dk = function (s, ts) { var d = mdDayOf_(s); if (!d || d > today + 1 || d < today - 400) d = ts ? misDay_(ts) : 0; return d; };
@@ -1170,7 +1172,7 @@ function pcHints_() {
   var c = CacheService.getScriptCache(), hit = c.get('pc_hints'); if (hit) return JSON.parse(hit);
   var now = Date.now(), today = misDay_(now), regs = {}, out = { at: now, err: {} };
   registers_().forEach(function (x) { regs[x.id] = x; });
-  var get = function (id) { return regs[id] && ['md', 'pc', 'flip'].indexOf(regs[id].kind) < 0 ? regData_(regs[id], false) : null; };
+  var get = function (id) { return regs[id] && ['md', 'pc', 'flip', 'flow'].indexOf(regs[id].kind) < 0 ? regData_(regs[id], false) : null; };
   var f = function (x, n) { return String(field_(x, n) || '').trim(); };
   var safe = function (n, fn) { try { fn(); } catch (e) { out.err[n] = String(e && e.message || e); } };
   var dk = function (s, ts) { var d = mdDayOf_(s); if (!d || d > today + 1 || d < today - 400) d = ts ? misDay_(ts) : 0; return d; };
@@ -1404,4 +1406,94 @@ function flipPdf_(me, q) {
   var b = find(regData_(r)) || find(regData_(r, true));
   if (!b) throw new Error('This policy is no longer in the folder.');
   return { ok: true, id: b.id, mod: b.mod, data: Utilities.base64Encode(flipBlob_(b).getBytes()) };
+}
+
+
+/* =====================================================================
+ * Flow charts: process flow charts drawn and edited inside the Suite.
+ * Register row: kind "flow", sheetId = sheet that stores the charts,
+ * opts = {"editors": ["email", ...]} (admins can always edit).
+ * ===================================================================== */
+PO_T_.Flow_Charts = ['id', 'title', 'subtitle', 'dept', 'data', 'order', 'active', 'ver', 'updatedAt', 'updatedBy'];
+PO_T_.Flow_Log = ['at', 'user', 'chart', 'action'];
+var FLOW_SEED_ = [["f_tender", {"title": "Order to Delivery Workflow", "sub": "Tender orders · from PO receipt to delivery", "dept": "Tender", "nodes": [{"id": "n1", "t": "start", "x": 420, "y": 0, "w": 360, "title": "Order received / P.O. receipt", "c": "green", "who": "Jonny", "when": "As and when PO is received"}, {"id": "n2", "t": "decision", "x": 420, "y": 150, "w": 360, "title": "Order acceptable?", "c": "orange"}, {"id": "n3", "t": "step", "x": 420, "y": 260, "w": 360, "title": "PO physical checking & comparison", "c": "blue", "who": "Jonny along with Manveer", "how": "Compare with submitted bill, GTP, tender and NIT T&C", "when": "Within 48 hr of receipt of PO"}, {"id": "n4", "t": "decision", "x": 420, "y": 440, "w": 360, "title": "Any correction required?", "c": "orange"}, {"id": "n5", "t": "step", "x": 20, "y": 40, "w": 320, "title": "Send back for corrections", "c": "blue", "who": "Jonny", "how": "Email / phone communication with department & agent", "when": "Within 24 hr of PO physical checking and comparing"}, {"id": "n6", "t": "decision", "x": 420, "y": 560, "w": 360, "title": "BG required as per PO T&C?", "c": "orange"}, {"id": "n7", "t": "step", "x": 900, "y": 520, "w": 340, "title": "Make BG from ICICI Bank", "c": "purple", "who": "Rupesh", "how": "Online ICICI Bank portal + physical BG collection", "when": "Within 15 days of PO acceptance"}, {"id": "n8", "t": "step", "x": 420, "y": 680, "w": 360, "title": "Check finished goods availability for PO", "c": "blue", "who": "Rajesh", "how": "Stock register + physical checking", "when": "At least 30 days before PO qty and last delivery due date"}, {"id": "n9", "t": "decision", "x": 420, "y": 860, "w": 360, "title": "Finished goods available?", "c": "orange"}, {"id": "n12", "t": "step", "x": 420, "y": 980, "w": 360, "title": "Place inspection call", "c": "blue", "who": "Manveer", "how": "Email", "when": "8–10 days before estimated material readiness, as per production planning & inspector availability"}, {"id": "n10", "t": "step", "x": 900, "y": 960, "w": 340, "title": "Send indent for balance raw material purchase", "c": "purple", "who": "Rajesh", "how": "WhatsApp / phone", "when": "Within 48 hrs of checking raw material availability"}, {"id": "n11", "t": "step", "x": 900, "y": 1140, "w": 340, "title": "Production planning to production department", "c": "purple", "who": "Rajesh, with discussion with Manveer", "how": "WhatsApp / physical", "when": "Within 24 hrs of checking raw material availability"}, {"id": "n13", "t": "step", "x": 420, "y": 1160, "w": 360, "title": "Inspection actual done", "c": "blue", "who": "Manveer", "how": "Physical", "when": "Max 10 days after raising inspection call"}, {"id": "n14", "t": "step", "x": 420, "y": 1320, "w": 360, "title": "Request dispatch instruction", "c": "blue", "who": "Manveer", "how": "Email", "when": "Within 24 hr of successful inspection"}, {"id": "n15", "t": "step", "x": 420, "y": 1480, "w": 360, "title": "Actual DI received", "c": "blue", "who": "Manveer (email communication with dept. / liaisoner)", "how": "Email / WhatsApp", "when": "Within 72 hr after DI request letter"}, {"id": "n16", "t": "step", "x": 420, "y": 1660, "w": 360, "title": "Book vehicle", "c": "blue", "who": "Rajesh", "how": "Phone / WhatsApp", "when": "Within 48 hrs after DI received"}, {"id": "n17", "t": "step", "x": 420, "y": 1820, "w": 360, "title": "Dispatch material", "c": "blue", "who": "Omprakash", "how": "As per packing list, with help of Manveer", "when": "Within 24 hrs of arrival of vehicle"}, {"id": "n18", "t": "step", "x": 420, "y": 1980, "w": 360, "title": "Make invoice", "c": "blue", "who": "Rupesh", "how": "Busy software", "when": "Within 2–3 hr of arrival of vehicle"}, {"id": "n19", "t": "step", "x": 420, "y": 2140, "w": 360, "title": "Confirm delivery", "c": "blue", "who": "Anu", "how": "Phone / WhatsApp", "when": "Within 7 days of dispatch of material"}, {"id": "n20", "t": "end", "x": 420, "y": 2300, "w": 360, "title": "Order dispatch & delivery completed", "c": "green"}, {"id": "n21", "t": "note", "x": 900, "y": 1380, "w": 340, "title": "Note", "c": "blue", "what": "When you finish your work, please inform the person in the next step right away. This helps them start their work without waiting. Thank you!"}], "edges": [{"id": "n1-n2", "from": "n1", "to": "n2"}, {"id": "n2-n3", "from": "n2", "to": "n3", "label": "Yes", "k": "yes"}, {"id": "n3-n4", "from": "n3", "to": "n4"}, {"id": "n4-n5", "from": "n4", "to": "n5", "label": "Yes", "fs": "l", "ts": "b", "k": "yes"}, {"id": "n5-n1", "from": "n5", "to": "n1", "fs": "t", "ts": "l", "k": "loop"}, {"id": "n4-n6", "from": "n4", "to": "n6", "label": "No", "k": "no"}, {"id": "n6-n7", "from": "n6", "to": "n7", "label": "Yes", "k": "yes"}, {"id": "n6-n8", "from": "n6", "to": "n8", "label": "No", "k": "no"}, {"id": "n7-n8", "from": "n7", "to": "n8", "fs": "b", "ts": "r"}, {"id": "n8-n9", "from": "n8", "to": "n9"}, {"id": "n9-n12", "from": "n9", "to": "n12", "label": "Yes", "k": "yes"}, {"id": "n9-n10", "from": "n9", "to": "n10", "label": "No / partly", "fs": "r", "ts": "t", "k": "no"}, {"id": "n10-n11", "from": "n10", "to": "n11"}, {"id": "n11-n12", "from": "n11", "to": "n12", "fs": "l", "ts": "r", "k": "loop"}, {"id": "n12-n13", "from": "n12", "to": "n13"}, {"id": "n13-n14", "from": "n13", "to": "n14"}, {"id": "n14-n15", "from": "n14", "to": "n15"}, {"id": "n15-n16", "from": "n15", "to": "n16"}, {"id": "n16-n17", "from": "n16", "to": "n17"}, {"id": "n17-n18", "from": "n17", "to": "n18"}, {"id": "n18-n19", "from": "n18", "to": "n19"}, {"id": "n19-n20", "from": "n19", "to": "n20"}]}], ["f_crm", {"title": "Dispatch to Collection — Process Flow", "sub": "CRM process · from dispatch to full payment", "dept": "CRM", "nodes": [{"id": "c1", "t": "step", "x": 300, "y": 0, "w": 500, "title": "Material dispatched to client", "c": "green", "who": "Dispatch team", "how": "Physical delivery + bill handover", "when": "Whenever needed", "what": "Dispatched with bill / challan. Bill no., date, client name and phone noted.", "note": "CRM fills the Google Form the same day of dispatch: https://forms.gle/2zWfwLAjXHFihXfe7", "no": "Step 1"}, {"id": "c2", "t": "step", "x": 300, "y": 220, "w": 500, "title": "Share dispatch information with client", "c": "purple", "who": "CRM", "how": "Call / WhatsApp / email to client", "when": "Within 24 hours of dispatch", "what": "Inform client: bill / challan no., material details, LR copy, ETA", "no": "Step 2"}, {"id": "c3", "t": "step", "x": 300, "y": 400, "w": 500, "title": "Delivery confirmation (within Delhi)", "c": "blue", "who": "CRM", "how": "Call / WhatsApp / email to client", "when": "Within 24 hours of dispatch", "what": "Confirm the Delhi client received the material. Record planned / actual / status.", "no": "Step 3"}, {"id": "c4", "t": "step", "x": 300, "y": 580, "w": 500, "title": "Delivery confirmation (outside Delhi)", "c": "blue", "who": "CRM", "how": "Call / WhatsApp / email to client", "when": "Within 96 hours of dispatch", "what": "Confirm the outstation client received the material. Record planned / actual / status.", "no": "Step 4"}, {"id": "c5", "t": "step", "x": 300, "y": 760, "w": 500, "title": "Confirm spec compliance & feedback", "c": "orange", "who": "CRM", "how": "Call / WhatsApp / email + feedback form", "when": "Within 72 hours of delivery confirmation", "what": "Confirm material matches spec. Collect quality feedback.", "no": "Step 5"}, {"id": "c6", "t": "step", "x": 300, "y": 940, "w": 500, "title": "Payment reminder & follow-up", "c": "red", "who": "CRM", "how": "Call / WhatsApp / email", "when": "2 days before payment due date", "what": "Remind customer of payment due. Track due days / planned / actual / status.", "note": "Confirm payment due date from Rahul Sir / Rajesh Sir", "no": "Step 6"}, {"id": "c7", "t": "decision", "x": 300, "y": 1150, "w": 500, "title": "Part or full payment received?", "c": "orange"}, {"id": "c8", "t": "step", "x": 300, "y": 1270, "w": 500, "title": "Part / full payment received", "c": "green", "who": "CRM", "how": "Call / WhatsApp / email + update account ledger", "when": "On receipt of payment", "what": "Record payment. If part payment, set a new due date and follow up again.", "no": "Step 7"}, {"id": "c9", "t": "step", "x": 300, "y": 1450, "w": 500, "title": "Full payment received — process complete", "c": "green", "who": "CRM", "how": "Call / WhatsApp / email + update account ledger", "when": "On receipt of full & final payment", "what": "Confirm complete payment. Close the order in records.", "no": "Step 8"}, {"id": "c10", "t": "end", "x": 300, "y": 1630, "w": 500, "title": "Process complete", "c": "teal", "what": "Full payment collected"}], "edges": [{"id": "c1-c2", "from": "c1", "to": "c2"}, {"id": "c2-c3", "from": "c2", "to": "c3"}, {"id": "c3-c4", "from": "c3", "to": "c4"}, {"id": "c4-c5", "from": "c4", "to": "c5"}, {"id": "c5-c6", "from": "c5", "to": "c6"}, {"id": "c6-c7", "from": "c6", "to": "c7"}, {"id": "c7-c6", "from": "c7", "to": "c6", "label": "Part payment", "fs": "l", "ts": "l", "k": "loop"}, {"id": "c7-c8", "from": "c7", "to": "c8", "label": "Full payment", "k": "yes"}, {"id": "c8-c9", "from": "c8", "to": "c9"}, {"id": "c9-c10", "from": "c9", "to": "c10"}]}]];
+function flowCanEdit_(me, r) {
+  if (me.role === 'admin') return true;
+  var ed = (scoreOpts_(r).editors || []).map(function (x) { return String(x).toLowerCase().trim(); });
+  return ed.indexOf(String(me.email || '').toLowerCase()) >= 0;
+}
+function flowBuild_(r, key) {
+  var ss = SpreadsheetApp.openById(r.sheetId), now = Date.now();
+  poSheet_(ss, 'Flow_Log');
+  var rows = poRows_(ss, 'Flow_Charts');
+  if (!rows.length) {
+    var sh = poSheet_(ss, 'Flow_Charts');
+    FLOW_SEED_.forEach(function (s, i) { sh.appendRow([s[0], s[1].title, s[1].sub || '', s[1].dept || '', JSON.stringify({ nodes: s[1].nodes, edges: s[1].edges }), i + 1, 'Yes', 1, new Date(), 'Hyphen Suite']); });
+    rows = poRows_(ss, 'Flow_Charts');
+  }
+  var charts = rows.filter(function (x) { return x.id && !/^n/i.test(String(x.active)); }).map(function (x) {
+    var d = { nodes: [], edges: [] }; try { d = JSON.parse(x.data || '{}'); } catch (e) {}
+    return { id: String(x.id), title: String(x.title || 'Untitled'), sub: String(x.subtitle || ''), dept: String(x.dept || ''), o: Number(x.order) || 99, ver: Number(x.ver) || 1, at: Number(x.updatedAt) || 0, by: String(x.updatedBy || ''), nodes: d.nodes || [], edges: d.edges || [] };
+  }).sort(function (a, b) { return a.o - b.o || a.title.localeCompare(b.title); });
+  var data = { kind: 'flow', at: now, rows: [], charts: charts };
+  bigPut_(key, data, REG_TTL);
+  return data;
+}
+function flowQuery_(me, r, data) {
+  return { ok: true, kind: 'flow', reg: { id: r.id, title: r.title }, charts: data.charts, canEdit: flowCanEdit_(me, r), admin: me.role === 'admin', sheetUrl: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '', at: data.at };
+}
+/** Clean a chart sent by the browser: only known fields, bounded sizes. */
+function flowClean_(d) {
+  var s = function (v, n) { return String(v == null ? '' : v).replace(/[\u0000-\u0008]/g, '').slice(0, n); };
+  var num = function (v, lo, hi) { v = Math.round(Number(v) || 0); return Math.max(lo, Math.min(hi, v)); };
+  var T = ['start', 'step', 'decision', 'end', 'note'], C = ['blue', 'green', 'purple', 'orange', 'red', 'teal', 'gray', 'amber', 'pink', 'navy'];
+  var nodes = (d.nodes || []).slice(0, 300).map(function (n) {
+    var o = { id: s(n.id, 24).replace(/[^\w-]/g, '') || ('n' + Math.random().toString(36).slice(2, 8)), t: T.indexOf(n.t) >= 0 ? n.t : 'step', x: num(n.x, -5000, 20000), y: num(n.y, -5000, 40000), w: num(n.w || 340, 120, 900), title: s(n.title, 200), c: C.indexOf(n.c) >= 0 ? n.c : 'blue' };
+    ['no', 'what', 'who', 'how', 'when', 'note'].forEach(function (k) { if (n[k]) o[k] = s(n[k], k === 'no' ? 30 : 1200); });
+    return o;
+  });
+  var ids = {}; nodes.forEach(function (n) { ids[n.id] = 1; });
+  var S4 = ['', 't', 'r', 'b', 'l'], K = ['', 'yes', 'no', 'loop'];
+  var edges = (d.edges || []).slice(0, 600).filter(function (e) { return ids[e.from] && ids[e.to]; }).map(function (e) {
+    var o = { id: s(e.id, 60) || (e.from + '-' + e.to), from: e.from, to: e.to };
+    if (e.label) o.label = s(e.label, 60);
+    if (S4.indexOf(e.fs) > 0) o.fs = e.fs; if (S4.indexOf(e.ts) > 0) o.ts = e.ts; if (K.indexOf(e.k) > 0) o.k = e.k;
+    return o;
+  });
+  return { nodes: nodes, edges: edges };
+}
+function flowSave_(me, q) {
+  var r = regFor_(me, q.id); if (r.kind !== 'flow') throw new Error('Not the flow chart app.');
+  if (!flowCanEdit_(me, r)) throw new Error('You can view flow charts but not change them. Ask an admin for edit access.');
+  var lock = LockService.getScriptLock(); lock.waitLock(20000);
+  try {
+    var ss = SpreadsheetApp.openById(r.sheetId), sh = poSheet_(ss, 'Flow_Charts'), head = PO_T_.Flow_Charts, now = new Date(), f = q.f || {}, op = q.op, res = { ok: true };
+    var s = function (v, n) { return String(v == null ? '' : v).trim().slice(0, n); };
+    var rows = poRows_(ss, 'Flow_Charts'), id = s(f.id, 40), hit = id ? rows.filter(function (x) { return String(x.id) === id; })[0] : null;
+    if (op === 'save') {
+      var title = s(f.title, 120); if (!title) throw new Error('Give the flow chart a name.');
+      var data = JSON.stringify(flowClean_(f.data || {}));
+      if (data.length > 45000) throw new Error('This flow chart is too big to save. Split it into two charts.');
+      if (hit) {
+        if (Number(f.ver) && Number(hit.ver) && Number(f.ver) !== Number(hit.ver)) throw new Error('Someone else changed this flow chart (' + (hit.updatedBy || '') + '). Close it, open it again and redo your change.');
+        var ver = (Number(hit.ver) || 1) + 1;
+        sh.getRange(hit._r, 1, 1, head.length).setValues([[id, title, s(f.sub, 200), s(f.dept, 60), data, hit.order || rows.length + 1, 'Yes', ver, now, me.name]]);
+        res.ver = ver; res.msg = 'Flow chart saved';
+      } else {
+        id = 'f' + now.getTime().toString(36);
+        var mx = rows.reduce(function (a, x) { return Math.max(a, Number(x.order) || 0); }, 0);
+        sh.appendRow([id, title, s(f.sub, 200), s(f.dept, 60), data, mx + 1, 'Yes', 1, now, me.name]);
+        res.ver = 1; res.msg = 'Flow chart created';
+      }
+      res.chartId = id;
+    } else if (op === 'delete') {
+      if (me.role !== 'admin') throw new Error('Only an admin can delete a flow chart.');
+      if (!hit) throw new Error('Flow chart not found.');
+      sh.getRange(hit._r, head.indexOf('active') + 1).setValue('No'); res.msg = 'Flow chart deleted';
+    } else throw new Error('Unknown action.');
+    poSheet_(ss, 'Flow_Log').appendRow([now, me.name, id, op + ' ' + s(f.title || (hit && hit.title), 120)]);
+    var data2 = flowBuild_(r, 'reg_' + r.id);
+    res.charts = data2.charts; res.at = data2.at;
+    return res;
+  } finally { lock.releaseLock(); }
 }
