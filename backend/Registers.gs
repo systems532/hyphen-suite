@@ -493,7 +493,7 @@ function alerts_(me, fresh) {
   // 10. PC Daily Tracker: report due by 5 PM, old pending items.
   Object.keys(regs).forEach(function (id) { if (regs[id].kind === 'pc') safe(regs[id].title, function () { pcAlerts_(add, data(id), now, id); }); });
   Object.keys(regs).forEach(function (id) { if (regs[id].kind === 'ea') safe(regs[id].title, function () { eaAlerts_(add, data(id), now, id); }); });
-  Object.keys(regs).forEach(function (id) { if (regs[id].kind === 'ptask') safe(regs[id].title, function () { ptAlerts_(add, data(id), now, id); }); });
+  Object.keys(regs).forEach(function (id) { if (regs[id].kind === 'ptask') safe(regs[id].title, function () { ptAlerts_(add, data(id), now, id, regs[id].title); }); });
   // 9. Security: admin sign-ins from a new device.
   safe('security', function () { secAlerts_(add, now); });
   // 8. Costing: material rates not updated for a week.
@@ -1660,7 +1660,7 @@ function eaAlerts_(add, data, now, regId) {
  * own Submit button: monthly 2 years ahead, yearly 5 years ahead).
  * ===================================================================== */
 PO_T_.Suite_Log = ['at', 'user', 'task', 'action'];
-var PT_H_ = { n: ['Name'], em: ['Email of Person Accountable'], dp: ['Department'], id: ['Task ID'], f: ['Freq'], t: ['Task'], p: ['Planned'], a: ['Actual'], s: ['Status'], e2: ['Email'] };
+var PT_H_ = { n: ['Name'], em: ['Email of Person Accountable'], dp: ['Department'], id: ['Task ID'], f: ['Freq'], t: ['Task'], p: ['Planned', 'Plan', 'Planned Date'], a: ['Actual'], s: ['Status'], e2: ['Email'] };
 function ptCols_(h) { var c = {}; Object.keys(PT_H_).forEach(function (k) { c[k] = misCol_(h, PT_H_[k]); }); ['n', 'id', 't', 'p', 'a', 's'].forEach(function (k) { if (c[k] < 0) throw new Error('Column "' + PT_H_[k][0] + '" is missing in Master.'); }); return c; }
 function ptBuild_(r, key) {
   var ss = SpreadsheetApp.openById(r.sheetId), now = Date.now();
@@ -1738,8 +1738,8 @@ function ptSave_(me, q) {
     var out = ptQuery_(me, r, ptBuild_(r, 'reg_' + r.id)); out.msg = msg; return out;
   } finally { lock.releaseLock(); }
 }
-function ptAlerts_(add, data, now, regId) {
+function ptAlerts_(add, data, now, regId, title) {
   var today = misDay_(now), late = data.tasks.filter(function (t) { return !t.s && t.p < today; }).sort(function (a, b) { return a.p - b.p; });
   var due = data.tasks.filter(function (t) { return !t.s && t.p === today; });
-  if (late.length) add(late.some(function (t) { return today - t.p >= 3; }) ? 'warning' : 'info', 'Personal tasks', 'pt_late', late.length + ' personal task' + (late.length === 1 ? '' : 's') + ' overdue', due.length ? due.length + ' more due today' : 'Mark them done in Personal Tasks', regId, late.slice(0, 8).map(function (t) { return t.t.slice(0, 60) + ' (' + dayN_(t.p) + ')'; }));
+  if (late.length) { var who = {}; late.forEach(function (t) { who[t.n] = (who[t.n] || 0) + 1; }); var many = Object.keys(who).length > 1; add(late.some(function (t) { return today - t.p >= 3; }) ? 'warning' : 'info', title || 'Checklist', regId + '_late', late.length + ' task' + (late.length === 1 ? '' : 's') + ' overdue · ' + (title || 'checklist'), many ? Object.keys(who).sort(function (a, b) { return who[b] - who[a]; }).map(function (k) { return k + ' ' + who[k]; }).join(' · ') : (due.length ? due.length + ' more due today' : 'Mark them done in the Suite'), regId, late.slice(0, 8).map(function (t) { return (many ? t.n + ': ' : '') + t.t.slice(0, 60) + ' (' + dayN_(t.p) + ')'; })); }
 }
