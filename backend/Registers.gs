@@ -43,7 +43,7 @@ function regData_(r, fresh) {
     if (hit) {
       // Cheap change check (at most once a minute): reload only if the sheet was edited after our copy.
       if (Date.now() - hit.at < 120000 || c.get('chk_' + r.id)) return hit;
-      if (r.kind === 'mis') { if (Date.now() - hit.at < 900000) return hit; } else if (r.kind === 'comply' || r.kind === 'po' || r.kind === 'cost' || r.kind === 'md' || r.kind === 'pc' || r.kind === 'flip' || r.kind === 'flow') { if (Date.now() - hit.at < 180000) return hit; } else {
+      if (r.kind === 'mis') { if (Date.now() - hit.at < 900000) return hit; } else if (r.kind === 'comply' || r.kind === 'po' || r.kind === 'cost' || r.kind === 'md' || r.kind === 'pc' || r.kind === 'flip' || r.kind === 'flow' || r.kind === 'ea') { if (Date.now() - hit.at < 180000) return hit; } else {
       var lu = 0; try { lu = DriveApp.getFileById(r.sheetId).getLastUpdated().getTime(); } catch (e) {}
       c.put('chk_' + r.id, '1', 60);
       if (lu && lu <= hit.at) return hit; }
@@ -60,6 +60,7 @@ function regData_(r, fresh) {
   if (r.kind === 'pc') return pcBuild_(r, key);
   if (r.kind === 'flip') return flipBuild_(r, key);
   if (r.kind === 'flow') return flowBuild_(r, key);
+  if (r.kind === 'ea') return eaBuild_(r, key);
   var ss = SpreadsheetApp.openById(r.sheetId), sh = ss.getSheetByName(r.tab), form = '';
   try { var fu = ss.getFormUrl(), fm = fu && fu.match(/\/forms\/d\/([-\w]+)/); if (fm) form = 'https://docs.google.com/forms/d/' + fm[1] + '/viewform'; } catch (e) {}
   var v = sh.getDataRange().getValues(), d = sh.getDataRange().getDisplayValues();
@@ -112,6 +113,7 @@ function regQuery_(me, q) {
   if (r.kind === 'pc') return pcQuery_(me, r, data);
   if (r.kind === 'flip') return flipQuery_(me, r, data);
   if (r.kind === 'flow') return flowQuery_(me, r, data);
+  if (r.kind === 'ea') return eaQuery_(me, r, data);
   if (r.kind === 'mis') return { ok: true, kind: 'mis', reg: { id: r.id, title: r.title }, srcs: data.srcs.map(function (x) { var y = JSON.parse(JSON.stringify(x)); if (me.role !== 'admin') y.url = ''; return y; }), who: data.who, ev: data.ev, today: misDay_(Date.now()), at: data.at };
   if (r.kind === 'fms') return { ok: true, kind: 'fms', reg: { id: r.id, title: r.title, titleField: r.titleField, subtitleField: r.subtitleField, keyFields: list_(r.keyFields), qtyField: r.qtyField, dueField: r.statusField, sheetUrl: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '' }, form: data.form || '', key: data.key, steps: data.steps, orders: data.orders, stats: { total: data.orders.length }, rows: [], at: data.at };
   var tz = TZ, today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd'), now = Date.now();
@@ -488,6 +490,7 @@ function alerts_(me, fresh) {
   Object.keys(regs).forEach(function (id) { if (regs[id].kind === 'po') safe(regs[id].title, function () { poAlerts_(add, data(id), now, id); }); });
   // 10. PC Daily Tracker: report due by 5 PM, old pending items.
   Object.keys(regs).forEach(function (id) { if (regs[id].kind === 'pc') safe(regs[id].title, function () { pcAlerts_(add, data(id), now, id); }); });
+  Object.keys(regs).forEach(function (id) { if (regs[id].kind === 'ea') safe(regs[id].title, function () { eaAlerts_(add, data(id), now, id); }); });
   // 9. Security: admin sign-ins from a new device.
   safe('security', function () { secAlerts_(add, now); });
   // 8. Costing: material rates not updated for a week.
@@ -1114,6 +1117,18 @@ function mdBuild_(r, key) {
     var ok = {}; (m.srcs || []).forEach(function (x, i) { if (x.type === 'checklist' || x.type === 'deleg') ok[i] = 1; });
     out.team = { w: m.who, r: m.ev.filter(function (e) { return ok[e[0]] && e[2] >= today - 35 && e[2] <= today && e[3] <= 3; }).map(function (e) { return [e[1], e[2], e[3]]; }) };
   });
+  safe('ea', function () {
+    var id = Object.keys(regs).filter(function (k) { return regs[k].kind === 'ea'; })[0]; if (!id) return; var d = get(id); if (!d) return;
+    var wk = function (x) { return Math.floor((x - d.wk0) / 7); }, cw = wk(today), W = {}, P = {}, open = 0, late = 0;
+    d.tasks.forEach(function (t) {
+      if (t.s === 'X' || !t.f) return; var w = wk(t.f); if (t.s === 'P') { open++; if (t.l < today) late++; }
+      if (w < cw - 9 || w > cw) return;
+      var k = t.s === 'C' ? (t.rv ? 2 : 1) : t.s === 'W' ? 3 : (t.l < today ? 3 : 4), a = W[w] || (W[w] = [w, 0, 0, 0, 0, 0]); a[1]++; a[k + 1]++;
+      if (w === cw) { var nm = t.n.split(' - ')[0], b = P[nm] || (P[nm] = [nm, 0, 0, 0, 0, 0]); b[1]++; b[k + 1]++; }
+    });
+    var wks = []; for (var i = cw - 9; i <= cw; i++) wks.push(W[i] || [i, 0, 0, 0, 0, 0]);
+    out.ea = { reg: id, wk0: d.wk0, cw: cw, wks: wks, ppl: Object.keys(P).map(function (k) { return P[k]; }), open: open, late: late };
+  });
   safe('alerts', function () {
     out.al = (alerts_({ role: 'admin' }, false).alerts || []).filter(function (a) { return a.sev !== 'info' && a.cat !== 'System'; }).slice(0, 12).map(function (a) { return [a.sev, a.cat, a.title, a.detail, a.reg]; });
   });
@@ -1496,4 +1511,138 @@ function flowSave_(me, q) {
     res.charts = data2.charts; res.at = data2.at;
     return res;
   } finally { lock.releaseLock(); }
+}
+
+
+/* =====================================================================
+ * EA Desk (kind 'ea'): the EA delegation system inside the Suite. Works
+ * on the same "Delegation Sheet" as the old web app (Master / Doer List),
+ * so both keep working. Extra details (priority, note, done time) live in
+ * an EA_Extra tab. Revision rules match the old app: at most 2 date
+ * changes inside the same week; a 3rd change or a move to another week
+ * marks the task "Week Shifted" and opens a fresh copy on the new date.
+ * Weeks run Sunday to Saturday from the first date in "Week List".
+ * ===================================================================== */
+PO_T_.EA_Extra = ['id', 'priority', 'note', 'by', 'createdAt', 'doneAt', 'doneBy', 'remark', 'updatedAt', 'updatedBy'];
+PO_T_.EA_Log = ['at', 'user', 'task', 'action'];
+var EA_M_ = ['Task ID', 'Name', 'Task', 'First Date', 'Revision 1', 'Revision 2', 'Latest Revision', 'Total Revisions', 'Status'];
+function eaDay_(v) { var ms = misMs_(v); return ms ? misDay_(ms) : 0; }
+function eaWk0_(ss) {
+  try { var w = ss.getSheetByName('Week List'); if (w) { var d = eaDay_(w.getRange(2, 2).getValue()); if (d) return d; } } catch (e) {}
+  var t = misDay_(Date.now()); return t - new Date(t * 864e5).getUTCDay();
+}
+function eaWeekOf_(d, wk0) { return Math.floor((d - wk0) / 7); }
+function eaBuild_(r, key) {
+  var ss = SpreadsheetApp.openById(r.sheetId), now = Date.now();
+  var mt = misVals_(ss, 'Master'); if (!mt.v) throw new Error('The Master tab is missing in the delegation sheet.');
+  var h = mt.d[0], c = {}; EA_M_.forEach(function (k) { c[k] = misCol_(h, [k]); });
+  var ex = {}; poRows_(ss, 'EA_Extra').forEach(function (x) { if (x.id) ex[String(x.id)] = x; });
+  poSheet_(ss, 'EA_Log');
+  var s = function (v, n) { return String(v == null ? '' : v).trim().slice(0, n || 400); };
+  var tasks = [];
+  for (var i = 1; i < mt.v.length; i++) {
+    var v = mt.v[i], dsp = mt.d[i], id = s(dsp[c['Task ID']], 30), tk = s(dsp[c['Task']], 600);
+    if (!id || !tk) continue;
+    var st = norm_(dsp[c['Status']]), x = ex[id] || {};
+    tasks.push({ id: id, n: s(dsp[c['Name']], 80), t: tk, f: eaDay_(v[c['First Date']]), r1: c['Revision 1'] >= 0 ? eaDay_(v[c['Revision 1']]) : 0, r2: c['Revision 2'] >= 0 ? eaDay_(v[c['Revision 2']]) : 0, l: eaDay_(v[c['Latest Revision']]) || eaDay_(v[c['First Date']]), rv: parseInt(dsp[c['Total Revisions']], 10) || 0,
+      s: /complete|done/.test(st) ? 'C' : /shift/.test(st) ? 'W' : /cancel/.test(st) ? 'X' : 'P', pr: s(x.priority, 10), no: s(x.note, 600), by: s(x.by, 60), ca: Number(x.createdAt) || 0, da: Number(x.doneAt) || 0, db: s(x.doneBy, 60), rm: s(x.remark, 300) });
+  }
+  var dl = misVals_(ss, 'Doer List'), doers = [];
+  for (var k = 1; k < (dl.d || []).length; k++) { var nm = s(dl.d[k][0], 60); if (!nm) continue; var num = s(dl.d[k][1], 20); doers.push({ name: nm, num: num, email: s(dl.d[k][2], 80), key: s(dl.d[k][3], 90) || (nm + (num ? ' - ' + num : '')) }); }
+  var data = { kind: 'ea', at: now, rows: [], tasks: tasks, doers: doers, wk0: eaWk0_(ss) };
+  bigPut_(key, data, REG_TTL);
+  return data;
+}
+function eaQuery_(me, r, data) {
+  return { ok: true, kind: 'ea', reg: { id: r.id, title: r.title }, tasks: data.tasks, doers: data.doers, wk0: data.wk0, today: misDay_(Date.now()), me: me.name, admin: me.role === 'admin', sheetUrl: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '', at: data.at };
+}
+function eaSave_(me, q) {
+  var r = regFor_(me, q.id); if (r.kind !== 'ea') throw new Error('Not the EA Desk.');
+  var lock = LockService.getScriptLock(); lock.waitLock(20000);
+  try {
+    var ss = SpreadsheetApp.openById(r.sheetId), sh = ss.getSheetByName('Master'), now = new Date(), today = misDay_(now.getTime()), f = q.f || {}, op = q.op, admin = me.role === 'admin', msg = '';
+    var txt = function (v, n) { return String(v == null ? '' : v).replace(/[\u0000-\u0008]/g, '').trim().slice(0, n || 300); };
+    var head = sh.getRange(1, 1, 1, sh.getLastColumn()).getDisplayValues()[0], c = {};
+    EA_M_.forEach(function (k) { c[k] = misCol_(head, [k]); if (c[k] < 0) throw new Error('Column "' + k + '" is missing in Master.'); });
+    var W = head.length, wk0 = eaWk0_(ss);
+    var newRow = function (id, name, task, day) { var row = head.map(function () { return ''; }); row[c['Task ID']] = id; row[c['Name']] = name; row[c['Task']] = task; row[c['First Date']] = poDate_(day); row[c['Latest Revision']] = poDate_(day); row[c['Total Revisions']] = 0; row[c['Status']] = 'Pending'; return row; };
+    var find = function (id) { var ids = sh.getRange(2, c['Task ID'] + 1, Math.max(1, sh.getLastRow() - 1), 1).getDisplayValues(); for (var i = 0; i < ids.length; i++) if (String(ids[i][0]).trim() === id) return i + 2; return 0; };
+    var extra = function (id, obj) {
+      var xs = poSheet_(ss, 'EA_Extra'), hd = PO_T_.EA_Extra, hit = poRows_(ss, 'EA_Extra').filter(function (y) { return String(y.id) === id; })[0];
+      var cur = hit ? xs.getRange(hit._r, 1, 1, hd.length).getValues()[0] : hd.map(function () { return ''; });
+      obj.id = id; obj.updatedAt = now; obj.updatedBy = me.name;
+      var row = hd.map(function (k, i) { return obj.hasOwnProperty(k) && obj[k] !== undefined ? obj[k] : cur[i]; });
+      if (hit) xs.getRange(hit._r, 1, 1, hd.length).setValues([row]); else xs.appendRow(row);
+      return hit;
+    };
+    var log = function (id, a) { poSheet_(ss, 'EA_Log').appendRow([now, me.name, id, a]); };
+    var mkId = function () { var a = 'abcdefghijklmnopqrstuvwxyz0123456789', o = ''; for (var i = 0; i < 7; i++) o += a.charAt(Math.floor(Math.random() * a.length)); return o; };
+    var dayOf = function (v) { var n = Number(v); if (n > 10000 && n < 100000) return n; return poDay_(v); };
+    var res = { ok: true };
+    if (op === 'add') {
+      var who = txt(f.doer, 90), list = (Array.isArray(f.tasks) ? f.tasks : String(f.tasks || '').split(/\n/)).map(function (x) { return txt(x, 600); }).filter(Boolean).slice(0, 25);
+      var day = dayOf(f.d) || today;
+      if (!who) throw new Error('Choose who will do the task.'); if (!list.length) throw new Error('Write the task.');
+      if (day < today - 1) throw new Error('The date is in the past.');
+      var ids = [];
+      list.forEach(function (t) { var id = mkId(); ids.push(id); sh.appendRow(newRow(id, who, t, day)); extra(id, { priority: txt(f.pr, 10), note: txt(f.note, 600), by: me.name, createdAt: now }); log(id, 'Delegated to ' + who + ': ' + t.slice(0, 80)); });
+      res.ids = ids; msg = list.length > 1 ? list.length + ' tasks delegated' : 'Task delegated';
+    } else {
+      var id0 = txt(f.id, 30), rowN = id0 ? find(id0) : 0;
+      if (op !== 'doer' && !rowN) throw new Error('Task not found. Refresh and try again.');
+      var rowV = rowN ? sh.getRange(rowN, 1, 1, W).getValues()[0] : null, st = rowV ? norm_(rowV[c['Status']]) : '';
+      if (op === 'done') {
+        if (/complete/.test(st)) throw new Error('Already marked done.');
+        sh.getRange(rowN, c['Status'] + 1).setValue('Completed');
+        extra(id0, { doneAt: now, doneBy: me.name, remark: txt(f.rm, 300) }); log(id0, 'Done'); msg = 'Marked done';
+      } else if (op === 'undo') {
+        if (!/complete/.test(st)) throw new Error('This task is not done.');
+        sh.getRange(rowN, c['Status'] + 1).setValue('Pending'); extra(id0, { doneAt: '', doneBy: '' }); log(id0, 'Reopened'); msg = 'Task reopened';
+      } else if (op === 'revise') {
+        if (/complete|shift|cancel/.test(st)) throw new Error('Only open tasks can get a new date.');
+        var nd = dayOf(f.d); if (!nd) throw new Error('Choose the new date.'); if (nd < today) throw new Error('The new date cannot be in the past.');
+        var rv = parseInt(rowV[c['Total Revisions']], 10) || 0, fd = eaDay_(rowV[c['First Date']]);
+        if (rv >= 2 || eaWeekOf_(nd, wk0) !== eaWeekOf_(fd, wk0)) {
+          if (rv < 2) sh.getRange(rowN, c['Total Revisions'] + 1).setValue(2);
+          sh.getRange(rowN, c['Status'] + 1).setValue('Week Shifted');
+          var nid = mkId(); sh.appendRow(newRow(nid, rowV[c['Name']], rowV[c['Task']], nd));
+          var old = poRows_(ss, 'EA_Extra').filter(function (y) { return String(y.id) === id0; })[0] || {};
+          extra(nid, { priority: old.priority || '', note: old.note || '', by: old.by || me.name, createdAt: now, remark: 'Carried from ' + id0 + (txt(f.rm, 200) ? ' · ' + txt(f.rm, 200) : '') });
+          log(id0, 'Week shifted to ' + dayN_(nd) + ' as ' + nid); res.newId = nid; msg = 'Moved to ' + dayN_(nd) + ' (week shifted)';
+        } else {
+          sh.getRange(rowN, (rv === 0 ? c['Revision 1'] : c['Revision 2']) + 1).setValue(poDate_(nd));
+          sh.getRange(rowN, c['Latest Revision'] + 1).setValue(poDate_(nd));
+          sh.getRange(rowN, c['Total Revisions'] + 1).setValue(rv + 1);
+          if (txt(f.rm, 200)) extra(id0, { remark: txt(f.rm, 300) });
+          log(id0, 'Revised to ' + dayN_(nd)); msg = 'New date ' + dayN_(nd) + ' (revision ' + (rv + 1) + ' of 2)';
+        }
+      } else if (op === 'edit') {
+        if (/complete|shift/.test(st) && !admin) throw new Error('Only an admin can change a closed task.');
+        if (txt(f.t, 600)) sh.getRange(rowN, c['Task'] + 1).setValue(txt(f.t, 600));
+        if (txt(f.doer, 90)) sh.getRange(rowN, c['Name'] + 1).setValue(txt(f.doer, 90));
+        extra(id0, { priority: txt(f.pr, 10), note: txt(f.note, 600) }); log(id0, 'Edited'); msg = 'Task updated';
+      } else if (op === 'cancel') {
+        if (!admin) throw new Error('Only an admin can cancel a task.');
+        sh.getRange(rowN, c['Status'] + 1).setValue('Cancelled'); extra(id0, { remark: txt(f.rm, 300) || 'Cancelled' }); log(id0, 'Cancelled'); msg = 'Task cancelled';
+      } else if (op === 'doer') {
+        var dsh = ss.getSheetByName('Doer List'); if (!dsh) throw new Error('The Doer List tab is missing.');
+        var nm = txt(f.name, 60), num = txt(f.num, 20).replace(/[^\d+]/g, ''), em = txt(f.email, 80), was = txt(f.was, 60);
+        if (!nm) throw new Error('Write the name.');
+        var dv = dsh.getRange(1, 1, Math.max(1, dsh.getLastRow()), 4).getDisplayValues(), at = 0;
+        for (var i2 = 1; i2 < dv.length; i2++) if (norm_(dv[i2][0]) === norm_(was || nm)) { at = i2 + 1; break; }
+        if (!at) { at = 0; for (var i3 = 1; i3 < dv.length; i3++) if (!String(dv[i3][0]).trim()) { at = i3 + 1; break; } if (!at) at = dv.length + 1; }
+        dsh.getRange(at, 1, 1, 4).setValues([[nm, num, em, nm + (num ? ' - ' + num : '')]]);
+        log('', 'Doer saved: ' + nm); msg = 'Doer saved';
+      } else throw new Error('Unknown action.');
+    }
+    try { CacheService.getScriptCache().remove('alerts'); } catch (e) {}
+    var data = eaBuild_(r, 'reg_' + r.id), out = eaQuery_(me, r, data);
+    out.msg = msg; Object.keys(res).forEach(function (k) { out[k] = res[k]; });
+    return out;
+  } finally { lock.releaseLock(); }
+}
+function eaAlerts_(add, data, now, regId) {
+  var today = misDay_(now), open = data.tasks.filter(function (t) { return t.s === 'P'; });
+  var late = open.filter(function (t) { return t.l && t.l < today; }).sort(function (a, b) { return a.l - b.l; });
+  if (late.length) add(late.some(function (t) { return today - t.l >= 3; }) ? 'warning' : 'info', 'EA delegation', 'ea_late', late.length + ' delegated task' + (late.length === 1 ? '' : 's') + ' overdue', 'Follow up in EA Desk', regId, late.slice(0, 8).map(function (t) { return t.n.split(' - ')[0] + ': ' + t.t.slice(0, 60) + ' (' + dayN_(t.l) + ')'; }));
 }
