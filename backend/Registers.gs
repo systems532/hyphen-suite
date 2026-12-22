@@ -12,7 +12,7 @@ function regFor_(me, id) {
   var r = registers_().filter(function (x) { return x.id === id; })[0];
   if (!r) throw new Error('Register not found.');
   if (me.role !== 'admin') {
-    var ok = allowed_(me, rows_('Apps')).some(function (i) { return i.url === '#reg:' + id; });
+    var ok = allowed_(me, rows_('Apps')).some(function (i) { return i.url === '#reg:' + id || String(i.url || '').indexOf('#reg:' + id + '/') === 0; });
     if (!ok) throw new Error('You do not have access to this register.');
   }
   return r;
@@ -43,7 +43,7 @@ function regData_(r, fresh) {
     if (hit) {
       // Cheap change check (at most once a minute): reload only if the sheet was edited after our copy.
       if (Date.now() - hit.at < 120000 || c.get('chk_' + r.id)) return hit;
-      if (r.kind === 'mis') { if (Date.now() - hit.at < 900000) return hit; } else if (r.kind === 'comply' || r.kind === 'po' || r.kind === 'cost' || r.kind === 'md' || r.kind === 'pc') { if (Date.now() - hit.at < 180000) return hit; } else {
+      if (r.kind === 'mis') { if (Date.now() - hit.at < 900000) return hit; } else if (r.kind === 'comply' || r.kind === 'po' || r.kind === 'cost' || r.kind === 'md' || r.kind === 'pc' || r.kind === 'flip') { if (Date.now() - hit.at < 180000) return hit; } else {
       var lu = 0; try { lu = DriveApp.getFileById(r.sheetId).getLastUpdated().getTime(); } catch (e) {}
       c.put('chk_' + r.id, '1', 60);
       if (lu && lu <= hit.at) return hit; }
@@ -58,6 +58,7 @@ function regData_(r, fresh) {
   if (r.kind === 'cost') return coBuild_(r, key);
   if (r.kind === 'md') return mdBuild_(r, key);
   if (r.kind === 'pc') return pcBuild_(r, key);
+  if (r.kind === 'flip') return flipBuild_(r, key);
   var ss = SpreadsheetApp.openById(r.sheetId), sh = ss.getSheetByName(r.tab), form = '';
   try { var fu = ss.getFormUrl(), fm = fu && fu.match(/\/forms\/d\/([-\w]+)/); if (fm) form = 'https://docs.google.com/forms/d/' + fm[1] + '/viewform'; } catch (e) {}
   var v = sh.getDataRange().getValues(), d = sh.getDataRange().getDisplayValues();
@@ -108,6 +109,7 @@ function regQuery_(me, q) {
   if (r.kind === 'cost') return coQuery_(me, r, data);
   if (r.kind === 'md') return mdQuery_(me, r, data);
   if (r.kind === 'pc') return pcQuery_(me, r, data);
+  if (r.kind === 'flip') return flipQuery_(me, r, data);
   if (r.kind === 'mis') return { ok: true, kind: 'mis', reg: { id: r.id, title: r.title }, srcs: data.srcs.map(function (x) { var y = JSON.parse(JSON.stringify(x)); if (me.role !== 'admin') y.url = ''; return y; }), who: data.who, ev: data.ev, today: misDay_(Date.now()), at: data.at };
   if (r.kind === 'fms') return { ok: true, kind: 'fms', reg: { id: r.id, title: r.title, titleField: r.titleField, subtitleField: r.subtitleField, keyFields: list_(r.keyFields), qtyField: r.qtyField, dueField: r.statusField, sheetUrl: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '' }, form: data.form || '', key: data.key, steps: data.steps, orders: data.orders, stats: { total: data.orders.length }, rows: [], at: data.at };
   var tz = TZ, today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd'), now = Date.now();
@@ -1039,7 +1041,7 @@ function mdDayOf_(s) {
 function mdBuild_(r, key) {
   var now = Date.now(), today = misDay_(now), from = today - 70, regs = {}, out = { kind: 'md', at: now, today: today, rows: [], err: {} };
   registers_().forEach(function (x) { regs[x.id] = x; });
-  var get = function (id) { return regs[id] && ['md', 'pc'].indexOf(regs[id].kind) < 0 ? regData_(regs[id], false) : null; };
+  var get = function (id) { return regs[id] && ['md', 'pc', 'flip'].indexOf(regs[id].kind) < 0 ? regData_(regs[id], false) : null; };
   var num = function (v) { var n = parseFloat(String(v == null ? '' : v).replace(/,/g, '').replace(/[^0-9.\-]/g, '')); return isNaN(n) ? 0 : n; };
   var safe = function (n, fn) { try { fn(); } catch (e) { out.err[n] = String(e && e.message || e); } };
   var dk = function (s, ts) { var d = mdDayOf_(s); if (!d || d > today + 1 || d < today - 400) d = ts ? misDay_(ts) : 0; return d; };
@@ -1168,7 +1170,7 @@ function pcHints_() {
   var c = CacheService.getScriptCache(), hit = c.get('pc_hints'); if (hit) return JSON.parse(hit);
   var now = Date.now(), today = misDay_(now), regs = {}, out = { at: now, err: {} };
   registers_().forEach(function (x) { regs[x.id] = x; });
-  var get = function (id) { return regs[id] && ['md', 'pc'].indexOf(regs[id].kind) < 0 ? regData_(regs[id], false) : null; };
+  var get = function (id) { return regs[id] && ['md', 'pc', 'flip'].indexOf(regs[id].kind) < 0 ? regData_(regs[id], false) : null; };
   var f = function (x, n) { return String(field_(x, n) || '').trim(); };
   var safe = function (n, fn) { try { fn(); } catch (e) { out.err[n] = String(e && e.message || e); } };
   var dk = function (s, ts) { var d = mdDayOf_(s); if (!d || d > today + 1 || d < today - 400) d = ts ? misDay_(ts) : 0; return d; };
@@ -1317,4 +1319,89 @@ function pcAlerts_(add, data, now, regId) {
   var yd = today - 1; if (new Date(yd * 864e5).getUTCDay() === 0) yd--; if (!rep[yd] && data.reports.length) add('info', 'PC report', 'pc_miss_' + yd, 'No PC report for ' + dayN_(yd), 'PC Daily Tracker', regId);
   var old = data.issues.filter(function (x) { return x.st === 'Open' && x.o && today - x.o >= 3; }).sort(function (a, b) { return a.o - b.o; });
   if (old.length) add(old.some(function (x) { return today - x.o >= 7; }) ? 'warning' : 'info', 'PC report', 'pc_open', old.length + ' pending item' + (old.length === 1 ? '' : 's') + ' open for 3+ days', 'Bills not received, short quantity etc. · PC Daily Tracker', regId, old.slice(0, 8).map(function (x) { return [x.t + (x.p ? ' · ' + x.p : ''), (x.ref ? x.ref + ' · ' : '') + 'open ' + (today - x.o) + ' days', 0]; }));
+}
+
+
+/* =====================================================================
+ * Flip books: every PDF / Word / Google Doc in a Drive folder becomes a
+ * page-turning book in the Suite (HR policies). Register row: kind "flip",
+ * sheetId = Drive folder id, opts = {"titles": {"<fileId>": "Nice title"}, "order": [ids], "hide": [ids]}.
+ * Files are served only to signed-in users who may open the register.
+ * ===================================================================== */
+function flipType_(m) {
+  if (m === MimeType.PDF) return 'pdf';
+  if (m === MimeType.GOOGLE_DOCS) return 'gdoc';
+  if (m === MimeType.GOOGLE_SLIDES) return 'gslides';
+  if (/wordprocessingml|msword/.test(m)) return 'docx';
+  return '';
+}
+function flipTitle_(base) {
+  var t = String(base || '').replace(/[_]+/g, ' ').replace(/\s+/g, ' ').trim();
+  t = t.replace(/\bAttendace\b/i, 'Attendance').replace(/^HCPL\s+/i, '');
+  return t.replace(/\b([a-z])/g, function (m) { return m.toUpperCase(); });
+}
+function flipBuild_(r, key) {
+  var o = scoreOpts_(r), titles = o.titles || {}, hide = o.hide || [];
+  var it = DriveApp.getFolderById(r.sheetId).getFiles(), all = [];
+  while (it.hasNext()) {
+    var f = it.next(), t = flipType_(f.getMimeType());
+    if (!t || hide.indexOf(f.getId()) >= 0) continue;
+    var nm = f.getName();
+    all.push({ id: f.getId(), file: nm, base: nm.replace(/\.[a-z0-9]{2,5}$/i, '').trim(), t: t, mod: f.getLastUpdated().getTime(), size: f.getSize() });
+  }
+  // One book per name: prefer the PDF, else the newest copy.
+  var by = {};
+  all.forEach(function (x) {
+    var k = x.base.toLowerCase().replace(/[^a-z0-9]+/g, ''), y = by[k];
+    if (!y || (x.t === 'pdf' && y.t !== 'pdf') || (x.t === y.t && x.mod > y.mod)) by[k] = x;
+  });
+  var order = o.order || [];
+  var books = Object.keys(by).map(function (k) { var x = by[k]; return { id: x.id, title: titles[x.id] || flipTitle_(x.base), file: x.file, base: x.base, t: x.t, mod: x.mod, size: x.size }; });
+  books.sort(function (a, b) { var ia = order.indexOf(a.id), ib = order.indexOf(b.id); if (ia < 0) ia = 99; if (ib < 0) ib = 99; return ia - ib || a.title.localeCompare(b.title); });
+  var data = { kind: 'flip', books: books, at: Date.now() };
+  bigPut_(key, data);
+  return data;
+}
+function flipQuery_(me, r, data) {
+  var books = (data.books || []).map(function (b) { return { id: b.id, title: b.title, file: b.file, t: b.t, mod: b.mod, size: b.size }; });
+  return { ok: true, kind: 'flip', reg: { id: r.id, title: r.title, folderUrl: me.role === 'admin' ? 'https://drive.google.com/drive/folders/' + r.sheetId : '' }, books: books, at: data.at };
+}
+function flipCacheFolder_() {
+  var p = PropertiesService.getScriptProperties(), id = p.getProperty('flip_cache_folder');
+  if (id) { try { var f = DriveApp.getFolderById(id); if (!f.isTrashed()) return f; } catch (e) {} }
+  var nf = DriveApp.createFolder('Hyphen Suite - flip book cache (do not share)');
+  p.setProperty('flip_cache_folder', nf.getId());
+  return nf;
+}
+/** Word files are converted once through Google Docs; the PDF is kept until the Word file changes. */
+function flipBlob_(b) {
+  var f = DriveApp.getFileById(b.id);
+  if (b.t === 'pdf') return f.getBlob();
+  if (b.t === 'gdoc' || b.t === 'gslides') return f.getAs(MimeType.PDF);
+  var props = PropertiesService.getScriptProperties(), pk = 'flip_' + b.id, saved = props.getProperty(pk);
+  if (saved) {
+    var s = JSON.parse(saved);
+    if (s.mod === b.mod) { try { return DriveApp.getFileById(s.pdf).getBlob(); } catch (e) {} }
+    try { DriveApp.getFileById(s.pdf).setTrashed(true); } catch (e) {}
+  }
+  var folder = flipCacheFolder_(), tok = ScriptApp.getOAuthToken();
+  var resp = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files/' + b.id + '/copy?supportsAllDrives=true', {
+    method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+    headers: { Authorization: 'Bearer ' + tok },
+    payload: JSON.stringify({ name: 'tmp ' + b.file, mimeType: 'application/vnd.google-apps.document', parents: [folder.getId()] })
+  });
+  if (resp.getResponseCode() !== 200) throw new Error('Could not convert ' + b.file + ' (' + resp.getResponseCode() + ').');
+  var gid = JSON.parse(resp.getContentText()).id, pdf;
+  try { pdf = DriveApp.getFileById(gid).getAs(MimeType.PDF); } finally { try { DriveApp.getFileById(gid).setTrashed(true); } catch (e) {} }
+  var out = folder.createFile(pdf.setName((b.base || 'policy') + '.pdf'));
+  props.setProperty(pk, JSON.stringify({ mod: b.mod, pdf: out.getId() }));
+  return out.getBlob();
+}
+function flipPdf_(me, q) {
+  var r = regFor_(me, q.id);
+  if (r.kind !== 'flip') throw new Error('Not a book shelf.');
+  var find = function (d) { return (d.books || []).filter(function (x) { return x.id === q.file; })[0]; };
+  var b = find(regData_(r)) || find(regData_(r, true));
+  if (!b) throw new Error('This policy is no longer in the folder.');
+  return { ok: true, id: b.id, mod: b.mod, data: Utilities.base64Encode(flipBlob_(b).getBytes()) };
 }
