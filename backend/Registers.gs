@@ -726,7 +726,8 @@ function poExt_(po, stages, st) {
   var out = stages.slice(), lots = st.filter(function (x) { return x.po === po.id && /^round@\d+$/.test(x.k); }).map(function (x) { return { n: +x.k.split('@')[1], d: x.d }; }).sort(function (a, b) { return a.n - b.n; });
   lots.forEach(function (l) {
     var prev = '';
-    PO_RP_.forEach(function (k) { var s = stages.filter(function (y) { return y.k === k; })[0]; if (!s) return; out.push({ k: k + '@' + l.n, l: s.l + ' · lot ' + l.n, who: s.who, base: prev ? prev : 'start', start: l.d, off: prev ? s.off : 2, g: 'Lot ' + l.n }); prev = k + '@' + l.n; });
+    var first = l.d ? 'start' : (l.n === 2 ? 'disp' : 'disp@' + (l.n - 1));
+    PO_RP_.forEach(function (k) { var s = stages.filter(function (y) { return y.k === k; })[0]; if (!s) return; out.push({ k: k + '@' + l.n, l: s.l + ' · lot ' + l.n, who: s.who, base: prev ? prev : first, start: l.d, off: prev ? s.off : 2, g: 'Lot ' + l.n }); prev = k + '@' + l.n; });
   });
   return out;
 }
@@ -878,9 +879,18 @@ function poSave_(me, q) {
       if (f.hasOwnProperty('na')) obj.na = f.na ? 'Yes' : '';
       if (f.hasOwnProperty('owner')) obj.owner = txt(f.owner, 80);
       if (f.hasOwnProperty('rm')) obj.remarks = txt(f.rm, 500);
-      if (f.checks && sk === 'accept') { var ck = {}; PO_CK_.forEach(function (c) { var v = f.checks[c] || {}; ck[c] = { v: /^y/i.test(v.v) ? 'Yes' : /^n/i.test(v.v) ? 'No' : '', rm: txt(v.rm, 200) }; }); obj.checks = JSON.stringify(ck); }
+      var wantLots = 0;
+      if (f.checks && sk === 'accept') { var ck = {}; PO_CK_.forEach(function (c) { var v = f.checks[c] || {}; ck[c] = { v: /^y/i.test(v.v) ? 'Yes' : /^n/i.test(v.v) ? 'No' : '', rm: txt(v.rm, 200) }; }); if (ck.ps.v === 'Yes') { wantLots = Math.max(2, Math.min(20, Math.round(Number(f.checks.lots) || 2))); ck.lots = wantLots; } obj.checks = JSON.stringify(ck); }
       put('PO_Stages', function (x) { return String(x.poId) === String(po.id) && String(x.stage) === sk; }, obj);
-      msg = (f.na ? 'Marked not needed: ' : obj.done ? 'Done: ' : f.hasOwnProperty('done') ? 'Reopened: ' : 'Updated: ') + lab + (obj.done ? ' (' + Utilities.formatDate(obj.done, TZ, 'd MMM') + ')' : '');
+      if (wantLots) { // keep one set of inspection → dispatch steps per lot
+        var cur = poRows_(ss, 'PO_Stages').filter(function (x) { return String(x.poId) === String(po.id); }), have = {};
+        cur.forEach(function (x) { var m = String(x.stage).match(/^round@(\d+)$/); if (m) have[+m[1]] = 1; });
+        for (var ln2 = 2; ln2 <= wantLots; ln2++) if (!have[ln2]) put('PO_Stages', null, { poId: String(po.id), stage: 'round@' + ln2, done: '', na: '', owner: '', remarks: '', by: me.name, at: now, checks: '' });
+        var extra = Object.keys(have).map(Number).filter(function (n) { return n > wantLots; }).sort(function (a, b) { return b - a; }), kept = [];
+        extra.forEach(function (n) { var rows = poRows_(ss, 'PO_Stages').filter(function (x) { return String(x.poId) === String(po.id) && (String(x.stage) === 'round@' + n || String(x.stage).split('@')[1] === String(n)); }); if (rows.some(function (x) { return String(x.stage).indexOf('round@') !== 0 && x.done; })) { kept.push(n); return; } var sh2 = poSheet_(ss, 'PO_Stages'); rows.sort(function (a, b) { return b._r - a._r; }).forEach(function (x) { sh2.deleteRow(x._r); }); });
+        f.lotMsg = ' · ' + wantLots + ' lots' + (kept.length ? ' (lot ' + kept.join(', ') + ' kept — has steps done)' : '');
+      }
+      msg = (f.na ? 'Marked not needed: ' : obj.done ? 'Done: ' : f.hasOwnProperty('done') ? 'Reopened: ' : 'Updated: ') + lab + (obj.done ? ' (' + Utilities.formatDate(obj.done, TZ, 'd MMM') + ')' : '') + (f.lotMsg || '');
     } else if (op === 'round') {
       if (!po) throw new Error('PO not found. Please refresh.');
       var srows = poRows_(ss, 'PO_Stages').filter(function (x) { return String(x.poId) === String(po.id); }), acc = srows.filter(function (x) { return String(x.stage) === 'accept'; })[0], ack = {};
@@ -889,6 +899,12 @@ function poSave_(me, q) {
       var ln = srows.reduce(function (a, x) { var m = String(x.stage).match(/^round@(\d+)$/); return m ? Math.max(a, +m[1]) : a; }, 1) + 1;
       put('PO_Stages', null, { poId: String(po.id), stage: 'round@' + ln, done: dt(f.d) || poDate_(misDay_(Date.now())), na: '', owner: '', remarks: txt(f.rm, 300), by: me.name, at: now, checks: '' });
       msg = 'Added lot ' + ln + ' (inspection → dispatch)' + (f.rm ? ' · ' + txt(f.rm, 60) : '');
+    } else if (op === 'roundEdit') {
+      if (!po) throw new Error('PO not found. Please refresh.');
+      var en = String(f.n || ''); if (!/^\d+$/.test(en)) throw new Error('Unknown lot.');
+      if (!poRows_(ss, 'PO_Stages').some(function (x) { return String(x.poId) === String(po.id) && String(x.stage) === 'round@' + en; })) throw new Error('This lot no longer exists. Please refresh.');
+      put('PO_Stages', function (x) { return String(x.poId) === String(po.id) && String(x.stage) === 'round@' + en; }, { done: dt(f.d), remarks: txt(f.rm, 300), by: me.name, at: now });
+      msg = 'Updated lot ' + en + (f.d ? ' · ready ' + Utilities.formatDate(dt(f.d), TZ, 'd MMM') : '');
     } else if (op === 'roundDel') {
       if (!po) throw new Error('PO not found. Please refresh.');
       var rn = String(f.n || ''); if (!/^\d+$/.test(rn)) throw new Error('Unknown lot.');
