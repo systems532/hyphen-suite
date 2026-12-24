@@ -780,15 +780,41 @@ var PO_Q_ = ['made', 'passed', 'di', 'sent']; // quantity movements: produced, i
 var PO_SH_ = {};
 function poSheet_(ss, name) {
   var mk = ss.getId() + '|' + name; if (PO_SH_[mk]) return PO_SH_[mk];
-  var head = PO_T_[name], sh = ss.getSheetByName(name);
+  var head = PO_T_[name], sh = ss.getSheetByName(name), log = /_Log$/.test(name), cc = CacheService.getScriptCache(), hk = 'hd_' + mk + '_' + head.length;
   if (!sh) { try { sh = ss.insertSheet(name); } catch (e) { SpreadsheetApp.flush(); sh = ss.getSheetByName(name); if (!sh) throw e; } }
-  var h = sh.getRange(1, 1, 1, head.length).getDisplayValues()[0];
+  if (log && cc.get(hk)) { PO_SH_[mk] = sh; return sh; } // log tabs are only added to: no need to read them each time
+  var all = log ? null : sh.getDataRange().getValues(), h = log ? sh.getRange(1, 1, 1, head.length).getDisplayValues()[0] : head.map(function (k, i) { return String(all[0][i] == null ? '' : all[0][i]); });
   if (h.join('|') !== head.join('|')) { sh.getRange(1, 1, 1, head.length).setValues([head]).setFontWeight('bold').setBackground('#dbeafe'); sh.setFrozenRows(1); }
-  PO_SH_[mk] = sh; return sh;
+  if (log) try { cc.put(hk, '1', 21600); } catch (e) {}
+  return PO_SH_[mk] = log ? sh : memSheet_(sh, all, head);
+}
+/** A tab read once per request: later reads come from memory, writes go to the sheet and to memory together. */
+function memSheet_(raw, all, head) {
+  var W = head.length, max = 0;
+  var mem = all.map(function (r) { r = r.slice(0, W); while (r.length < W) r.push(''); return r; }); mem[0] = head.slice();
+  var room = function (last) { if (last <= mem.length) return; if (!max) max = raw.getMaxRows(); if (last > max) { raw.insertRowsAfter(max, last - max + 50); max = last + 50; } };
+  var keep = function (r, c, v) { v.forEach(function (row, i) { while (mem.length < r + i) mem.push(head.map(function () { return ''; })); row.forEach(function (x, j) { if (c - 1 + j < W) mem[r - 1 + i][c - 1 + j] = x == null ? '' : x; }); }); };
+  return {
+    mem: mem, raw: raw,
+    getLastRow: function () { return mem.length; },
+    getRange: function (r, c, h, w) {
+      if (typeof r === 'string') return raw.getRange(r);
+      h = h || 1; w = w || 1; if (c - 1 + w > W) return raw.getRange(r, c, h, w);
+      var me = {
+        getValues: function () { var o = []; for (var i = 0; i < h; i++) { var x = mem[r - 1 + i]; o.push(x ? x.slice(c - 1, c - 1 + w) : head.slice(0, w).map(function () { return ''; })); } return o; },
+        getValue: function () { return me.getValues()[0][0]; },
+        setValues: function (v) { room(r + h - 1); raw.getRange(r, c, h, w).setValues(v); keep(r, c, v); return me; },
+        setValue: function (v) { return me.setValues([[v]]); }
+      };
+      return me;
+    },
+    appendRow: function (row) { raw.appendRow(row); keep(mem.length + 1, 1, [row]); return this; },
+    deleteRow: function (n) { raw.deleteRow(n); mem.splice(n - 1, 1); max = 0; return this; }
+  };
 }
 function poRows_(ss, name) {
   var sh = poSheet_(ss, name), head = PO_T_[name], n = sh.getLastRow() - 1; if (n < 1) return [];
-  var v = sh.getRange(2, 1, n, head.length).getValues(), out = [];
+  var v = sh.mem ? sh.mem.slice(1) : sh.getRange(2, 1, n, head.length).getValues(), out = [];
   v.forEach(function (r, i) {
     if (r.join('') === '') return; var o = { _r: i + 2 };
     head.forEach(function (k, j) { var x = r[j]; o[k] = x instanceof Date ? (/At$|^at$/.test(k) ? x.getTime() : misDay_(x.getTime())) : x; });
@@ -815,10 +841,10 @@ function staff_(sid) {
   try { c.put('staff_' + sid, JSON.stringify(out), 60); } catch (e) {}
   return out;
 }
-function poBuild_(r, key) {
+function poBuild_(r, key, log0) {
   var o = scoreOpts_(r), ss = SpreadsheetApp.openById(r.sheetId), now = Date.now();
   var L = poRows_(ss, 'PO_List'), I = poRows_(ss, 'PO_Items'), S = poRows_(ss, 'PO_Stages'), Q = poRows_(ss, 'PO_Qty'), B = poRows_(ss, 'PO_BG');
-  var lg = poSheet_(ss, 'PO_Log'), ln = lg.getLastRow() - 1, log = [];
+  var lg = log0 ? null : poSheet_(ss, 'PO_Log'), ln = log0 ? 0 : lg.getLastRow() - 1, log = log0 ? log0.slice().reverse() : [];
   if (ln > 0) { var lv = lg.getRange(Math.max(2, ln - 298), 1, Math.min(ln, 299), 5).getValues(); lv.forEach(function (x) { if (x[0]) log.push([x[0] instanceof Date ? x[0].getTime() : misMs_(x[0]), String(x[1]), String(x[2]), String(x[3]), String(x[4])]); }); }
   var sm = null; try { sm = staff_(o.staff); } catch (e) {}
   var owners = (sm && sm.owners) || o.owners || {};
@@ -837,7 +863,7 @@ function poBuild_(r, key) {
 }
 function poQuery_(me, r, data) {
   var out = JSON.parse(JSON.stringify(data)); delete out.rows;
-  out.ok = true; out.reg = { id: r.id, title: r.title }; out.today = misDay_(Date.now()); out.me = me.name;
+  out.ok = true; out.v = 2; out.reg = { id: r.id, title: r.title }; out.today = misDay_(Date.now()); out.me = me.name;
   out.admin = me.role === 'admin'; out.sheetUrl = me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '';
   out.people = data.staff && data.staff.length ? data.staff.slice().sort() : rows_('Users').filter(function (u) { return truthy_(u.active) && u.name; }).map(function (u) { return String(u.name); }).sort();
   if (me.role !== 'admin') out.staffUrl = '';
@@ -891,7 +917,8 @@ function poSave_(me, q) {
     var txt = function (v, n) { return String(v == null ? '' : v).trim().slice(0, n || 300); };
     var dt = function (v) { var d = poDay_(v); return d ? poDate_(d) : ''; };
     var poOf = function (id) { return poRows_(ss, 'PO_List').filter(function (x) { return String(x.id) === String(id); })[0]; };
-    var po = q.po ? poOf(q.po) : null;
+    var nid = function (v) { return /^p[0-9a-z]{7}$/.test(String(v || '')) ? String(v) : 'p' + Utilities.getUuid().replace(/-/g, '').slice(0, 7); };
+    var po = q.po ? poOf(q.po) : op === 'po' && f.nid ? poOf(f.nid) : null;
     var lotsNow = function () { // lots of this PO now, and the highest lot number that already has work or quantities
       var P = { id: String(po.id) }, all = poRows_(ss, 'PO_Stages').filter(function (x) { return String(x.poId) === P.id; }), used = 0;
       var st = all.map(function (x) { var c = null; try { c = x.checks ? JSON.parse(x.checks) : null; } catch (e) {} return { po: P.id, k: String(x.stage), d: poDay_(x.done), rm: String(x.remarks), ck: c }; });
@@ -926,9 +953,9 @@ function poSave_(me, q) {
       msg = L0.length > 1 ? 'Lot plan saved · ' + L0.length + ' lots' : 'Supply in one lot';
     } else if (op === 'po') {
       if (!txt(f.no) || !txt(f.cu)) throw new Error('PO number and customer are required.');
-      var dup = poRows_(ss, 'PO_List').filter(function (x) { return norm_(x.poNo) === norm_(f.no) && norm_(x.customer) === norm_(f.cu) && String(x.id) !== String(q.po || ''); })[0];
+      var dup = poRows_(ss, 'PO_List').filter(function (x) { return norm_(x.poNo) === norm_(f.no) && norm_(x.customer) === norm_(f.cu) && String(x.id) !== String(po ? po.id : ''); })[0];
       if (dup) throw new Error('PO ' + f.no + ' of ' + f.cu + ' already exists.');
-      var id = po ? String(po.id) : Utilities.getUuid().slice(0, 8), isNew = !po;
+      var id = po ? String(po.id) : nid(f.nid), isNew = !po;
       var rec = { id: id, poNo: txt(f.no, 80), customer: txt(f.cu, 120), poDate: dt(f.pd), receiptDate: dt(f.rd) || (isNew ? poDate_(misDay_(Date.now())) : ''), deliveryDue: dt(f.due), value: Number(f.val) || '', responsible: txt(f.resp, 80), custRef: txt(f.ref, 120), project: txt(f.prj, 160), paymentTerms: txt(f.pay, 200), inspectionAgency: txt(f.ag, 120), location: txt(f.loc, 160), bgRequired: f.bg ? 'Yes' : 'No', ldClause: txt(f.ld, 300), remarks: txt(f.rm, 500), fileUrl: txt(f.file, 400), updatedAt: now, updatedBy: me.name };
       if (isNew) { rec.status = 'Open'; rec.createdAt = now; rec.createdBy = me.name; }
       put('PO_List', isNew ? null : function (x) { return String(x.id) === id; }, rec);
@@ -937,7 +964,7 @@ function poSave_(me, q) {
         var sh = poSheet_(ss, 'PO_Items'), keep = {}, all = poRows_(ss, 'PO_Items');
         f.items.forEach(function (it, n) {
           if (!txt(it.d) && !Number(it.q)) return;
-          var iid = it.id && all.some(function (x) { return String(x.id) === String(it.id) && String(x.poId) === id; }) ? String(it.id) : Utilities.getUuid().slice(0, 8); keep[iid] = 1;
+          var iid = it.id && all.some(function (x) { return String(x.id) === String(it.id) && String(x.poId) === id; }) ? String(it.id) : all.some(function (x) { return String(x.id) === String(it.id); }) ? nid() : nid(it.id); keep[iid] = 1;
           put('PO_Items', function (x) { return String(x.id) === iid; }, { id: iid, poId: id, itemNo: txt(it.no, 20) || String(n + 1), description: txt(it.d, 300), unit: txt(it.u, 20) || 'Mtr', qty: Number(it.q) || 0, rate: Number(it.rate) || '', remarks: txt(it.rm, 200) });
         });
         poRows_(ss, 'PO_Items').filter(function (x) { return String(x.poId) === id && !keep[String(x.id)]; }).sort(function (a, b) { return b._r - a._r; }).forEach(function (x) {
@@ -995,27 +1022,29 @@ function poSave_(me, q) {
       if (PO_Q_.indexOf(f.t) < 0) throw new Error('Unknown quantity type.');
       var lots1 = lotsNow().rows, lotn = lots1.length ? Math.round(Number(f.lot)) || 1 : ''; if (lotn && !lots1.some(function (l) { return l.n === lotn; })) throw new Error('This lot no longer exists. Please refresh.');
       var its1 = poRows_(ss, 'PO_Items').filter(function (x) { return String(x.poId) === String(po.id); }), old1 = poRows_(ss, 'PO_Qty'), day1 = dt(f.d) || poDate_(misDay_(Date.now())), head1 = PO_T_.PO_Qty, said = [];
-      var list1 = (Array.isArray(f.items) ? f.items : [{ it: f.it, q: f.q }]).slice(0, 100).map(function (e) { // one entry can cover several items
+      var list1 = (Array.isArray(f.items) ? f.items : [{ it: f.it, q: f.q }]).slice(0, 100);
+      var sent1 = list1.length && list1.every(function (e) { return e.id && old1.some(function (x) { return String(x.id) === String(e.id); }); }); // the same entry sent again after a lost connection
+      list1 = sent1 ? [] : list1.map(function (e) { // one entry can cover several items
         var item = its1.filter(function (x) { return String(x.id) === String(e.it); })[0]; if (!item) throw new Error('Choose an item.');
         var qn = Number(e.q); if (!(qn > 0)) throw new Error('Enter a quantity above zero.');
         var sofar = old1.filter(function (x) { return String(x.itemId) === String(item.id) && x.type === f.t; }).reduce(function (a, x) { return a + (Number(x.qty) || 0); }, 0);
         if (sofar + qn > (Number(item.qty) || 0) * 1.1 && !f.force) throw new Error('"' + item.description + '": this goes above the ordered quantity (' + item.qty + '). Tick "Allow more than ordered" to save anyway.');
         said.push(qn + ' ' + (item.unit || '') + ' · ' + item.description);
-        var rec = { id: Utilities.getUuid().slice(0, 8), poId: String(po.id), itemId: String(item.id), type: f.t, date: day1, qty: qn, ref: txt(f.ref, 120), extra: txt(f.ex, 200), by: me.name, at: now, lot: lotn };
+        var rec = { id: nid(e.id), poId: String(po.id), itemId: String(item.id), type: f.t, date: day1, qty: qn, ref: txt(f.ref, 120), extra: txt(f.ex, 200), by: me.name, at: now, lot: lotn };
         return head1.map(function (k) { return rec[k]; });
       });
-      if (!list1.length) throw new Error('Enter a quantity above zero.');
-      var qsh = poSheet_(ss, 'PO_Qty'); qsh.getRange(qsh.getLastRow() + 1, 1, list1.length, head1.length).setValues(list1);
-      msg = ({ made: 'Produced', passed: 'Inspection passed', di: 'DI', sent: 'Dispatched' })[f.t] + ' ' + said.slice(0, 3).join(', ') + (said.length > 3 ? ' + ' + (said.length - 3) + ' more items' : '') + (lotn ? ' · lot ' + lotn : '') + (f.ref ? ' · ' + txt(f.ref, 60) : '');
+      if (!list1.length && !sent1) throw new Error('Enter a quantity above zero.');
+      var qsh = poSheet_(ss, 'PO_Qty'); if (list1.length) qsh.getRange(qsh.getLastRow() + 1, 1, list1.length, head1.length).setValues(list1);
+      msg = sent1 ? 'Quantity saved' : ({ made: 'Produced', passed: 'Inspection passed', di: 'DI', sent: 'Dispatched' })[f.t] + ' ' + said.slice(0, 3).join(', ') + (said.length > 3 ? ' + ' + (said.length - 3) + ' more items' : '') + (lotn ? ' · lot ' + lotn : '') + (f.ref ? ' · ' + txt(f.ref, 60) : '');
     } else if (op === 'qtyDel') {
       if (!po) throw new Error('PO not found. Please refresh.');
       var mv = poRows_(ss, 'PO_Qty').filter(function (x) { return String(x.id) === String(f.mid) && String(x.poId) === String(po.id); })[0]; if (!mv) throw new Error('Entry not found.');
       poSheet_(ss, 'PO_Qty').deleteRow(mv._r); msg = 'Removed ' + mv.type + ' entry of ' + mv.qty;
     } else if (op === 'bg') {
       if (!po) throw new Error('PO not found. Please refresh.');
-      var bid = f.bid || Utilities.getUuid().slice(0, 8);
+      var bid = f.bid || nid(), had1 = f.bid && poRows_(ss, 'PO_BG').some(function (x) { return String(x.id) === String(f.bid); });
       put('PO_BG', f.bid ? function (x) { return String(x.id) === String(f.bid); } : null, { id: bid, poId: String(po.id), type: txt(f.t, 40) || 'Performance', bgNo: txt(f.no, 60), bank: txt(f.bank, 80), value: Number(f.val) || '', issueDate: dt(f.iss), expiryDate: dt(f.exp), claimExpiry: dt(f.cl), status: txt(f.st, 30) || 'Active', remarks: txt(f.rm, 300), by: me.name, at: now });
-      msg = (f.bid ? 'Updated' : 'Added') + ' BG ' + txt(f.no, 60);
+      msg = (had1 ? 'Updated' : 'Added') + ' BG ' + txt(f.no, 60);
     } else if (op === 'status') {
       if (!po) throw new Error('PO not found. Please refresh.');
       var ok = ['Open', 'On hold', 'Completed', 'Cancelled']; if (ok.indexOf(f.st) < 0) throw new Error('Unknown status.');
@@ -1023,12 +1052,12 @@ function poSave_(me, q) {
       put('PO_List', function (x) { return String(x.id) === String(po.id); }, { status: f.st, updatedAt: now, updatedBy: me.name, remarks: f.rm ? txt(f.rm, 500) : po.remarks });
       msg = 'Status → ' + f.st + (f.rm ? ' · ' + txt(f.rm, 80) : '');
     } else throw new Error('Unknown action.');
-    poSheet_(ss, 'PO_Log').appendRow([now, me.name, String(po ? po.id : ''), String(po ? po.poNo : ''), msg]);
-    SpreadsheetApp.flush();
+    var line = [now, me.name, String(po ? po.id : ''), String(po ? po.poNo : ''), msg], was0 = bigGet_(key);
+    poSheet_(ss, 'PO_Log').appendRow(line);
     CacheService.getScriptCache().remove('alerts');
-    var res = poQuery_(me, r, poBuild_(r, key)); res.saved = q.po || ''; res.msg = msg;
+    var res = poQuery_(me, r, poBuild_(r, key, was0 && was0.log ? [[now.getTime(), line[1], line[2], line[3], line[4]]].concat(was0.log).slice(0, 299) : null)); res.saved = q.po || ''; res.msg = msg;
     return res;
-  } finally { lock.releaseLock(); }
+  } finally { try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); } }
 }
 
 /* =====================================================================
@@ -1161,7 +1190,7 @@ function coSave_(me, q) {
     SpreadsheetApp.flush();
     var res = coQuery_(me, r, coBuild_(r, key)); res.savedId = q.saved || ''; res.msg = msg;
     return res;
-  } finally { lock.releaseLock(); }
+  } finally { try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); } }
 }
 function coAlerts_(add, data, now, regId) {
   var last = data.rates.reduce(function (a, x) { return Math.max(a, x.at || 0); }, 0), days = last ? Math.floor((now - last) / 864e5) : 99;
@@ -1461,7 +1490,7 @@ function pcSave_(me, q) {
     try { poSheet_(ss, 'PC_Log').appendRow([now, me.name, op, txt(JSON.stringify(f), 300)]); } catch (e) {}
     CacheService.getScriptCache().remove(key + '_n');
     var data = pcBuild_(r, key), out = pcQuery_(me, r, data); out.msg = msg; out.issueId = res.issueId; return out;
-  } finally { lock.releaseLock(); }
+  } finally { try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); } }
 }
 function pcAlerts_(add, data, now, regId) {
   var today = misDay_(now), dow = new Date(today * 864e5).getUTCDay(), hr = Number(Utilities.formatDate(new Date(now), TZ, 'H')) + Number(Utilities.formatDate(new Date(now), TZ, 'm')) / 60;
@@ -1644,7 +1673,7 @@ function flowSave_(me, q) {
     var data2 = flowBuild_(r, 'reg_' + r.id);
     res.charts = data2.charts; res.at = data2.at;
     return res;
-  } finally { lock.releaseLock(); }
+  } finally { try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); } }
 }
 
 
@@ -1773,7 +1802,7 @@ function eaSave_(me, q) {
     var data = eaBuild_(r, 'reg_' + r.id), out = eaQuery_(me, r, data);
     out.msg = msg; Object.keys(res).forEach(function (k) { out[k] = res[k]; });
     return out;
-  } finally { lock.releaseLock(); }
+  } finally { try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); } }
 }
 function eaAlerts_(add, data, now, regId) {
   var today = misDay_(now), open = data.tasks.filter(function (t) { return t.s === 'P'; });
