@@ -1973,3 +1973,69 @@ function mdAiKeySave_(me, q) {
   props.setProperty('GEMINI_KEY', key); log_(me.name, 'Connected Gemini key');
   return { ok: true, aiOn: true, msg: 'Gemini connected' };
 }
+/* =====================================================================
+ * Checklists (Dispatch, Unloading, Maintenance): points live in the "Checklists" tab,
+ * filled copies are saved in the "Checklist Records" sheet, one tab per checklist.
+ * ===================================================================== */
+function ckDef_(me, key) {
+  var r = regFor_(me, 'checklists');
+  if (me.role !== 'admin' && !allowed_(me, rows_('Apps')).some(function (i) { return i.url === '#reg:checklists/' + key; })) throw new Error('You do not have access to this checklist.');
+  var x = regData_(r).rows.filter(function (y) { return y.f.Key === key; })[0];
+  if (!x) throw new Error('Checklist not found.');
+  var ln = function (s) { return String(s || '').split('\n').map(function (t) { return t.trim(); }).filter(String); };
+  var o = scoreOpts_(r); if (!o.records) { flush_('Registers'); o = scoreOpts_(regFor_(me, 'checklists')); }
+  if (!o.records) throw new Error('The records sheet is not set up yet.');
+  return {
+    name: x.f.Name, records: o.records, ans: ln(x.f.Answers), sign: ln(x.f['Sign-off']),
+    fields: ln(x.f.Fields).map(function (t) { var p = t.split('|'); return { l: p[0].trim(), k: (p[1] || '').trim() }; }),
+    q: ln(x.f.Items).filter(function (t) { return t.charAt(0) !== '#'; }).map(function (t) { return t.split('::')[0].trim(); })
+  };
+}
+function ckSave_(me, q) {
+  var key = String(q.key || ''), id = String(q.rid || ''), c = ckDef_(me, key), d = q.d || {}, f = d.f || {}, a = d.a || {}, m = d.r || {};
+  if (!/^[\w-]{8,40}$/.test(id)) throw new Error('Bad record.');
+  var s = function (v, n) { v = String(v == null ? '' : v).trim().slice(0, n || 200); return v.charAt(0) === '=' ? "'" + v : v; };
+  var out = { f: {}, a: {}, r: {}, q: c.q }, row = {}, bad = 0;
+  c.fields.forEach(function (x) {
+    var v = s(f[x.l]); if (!v) return; out.f[x.l] = v;
+    var dm = x.k === 'date' && v.match(/^(\d{4})-(\d\d)-(\d\d)$/); row[x.l] = dm ? dm[3] + '/' + dm[2] + '/' + dm[1] : v;
+  });
+  c.q.forEach(function (t, i) {
+    var v = String(a[i + 1] || ''), r = s(m[i + 1], 300);
+    if (c.ans.indexOf(v) < 0) throw new Error('Point ' + (i + 1) + ' is not answered.');
+    if (/^(no|not ok)$/i.test(v)) bad++;
+    out.a[i + 1] = v; if (r) out.r[i + 1] = r; row[t] = v + (r ? ' - ' + r : '');
+  });
+  out.f.Remarks = row.Remarks = s(f.Remarks, 1000);
+  c.sign.forEach(function (t) { var v = s(f[t]); if (v) out.f[t] = row[t] = v; });
+  var now = new Date(); row['Saved on'] = Utilities.formatDate(now, TZ, 'dd/MM/yyyy HH:mm'); row['Saved by'] = me.name;
+  row['Points checked'] = String(c.q.length); row.Problems = String(bad); row['Record ID'] = id; row.Data = JSON.stringify(out);
+  var lock = LockService.getScriptLock(); lock.waitLock(20000);
+  try {
+    var ss = SpreadsheetApp.openById(c.records), sh = ss.getSheetByName(c.name) || ss.insertSheet(c.name);
+    var want = ['Saved on', 'Saved by'].concat(c.fields.map(function (x) { return x.l; }), ['Points checked', 'Problems'], c.q, ['Remarks'], c.sign, ['Record ID', 'Data']);
+    var last = sh.getLastRow(), head = last ? sh.getRange(1, 1, 1, sh.getLastColumn()).getDisplayValues()[0] : [], add = want.filter(function (h) { return head.indexOf(h) < 0; });
+    if (add.length) {
+      var at = head.length; head = head.concat(add);
+      if (head.length > sh.getMaxColumns()) sh.insertColumnsAfter(sh.getMaxColumns(), head.length - sh.getMaxColumns());
+      sh.getRange(1, at + 1, 1, add.length).setValues([add]).setFontWeight('bold').setBackground('#dbeafe').setWrap(true).setVerticalAlignment('top');
+      if (!at) { sh.setFrozenRows(1); sh.setFrozenColumns(2); sh.hideColumns(head.indexOf('Record ID') + 1); sh.hideColumns(head.indexOf('Data') + 1); }
+    }
+    var idc = head.indexOf('Record ID') + 1; last = Math.max(sh.getLastRow(), 1);
+    // The same record sent twice (slow network) is kept once.
+    var dup = last > 1 && sh.getRange(2, idc, last - 1, 1).getDisplayValues().some(function (y) { return y[0] === id; });
+    if (!dup) {
+      if (last + 1 > sh.getMaxRows()) sh.insertRowsAfter(sh.getMaxRows(), 200);
+      sh.getRange(last + 1, 1, 1, head.length).setNumberFormat('@').setValues([head.map(function (h) { return row[h] == null ? '' : row[h]; })]);
+    }
+  } finally { lock.releaseLock(); }
+  return { ok: true, at: now.getTime(), by: me.name };
+}
+function ckLog_(me, q) {
+  var c = ckDef_(me, String(q.key || '')), ss = SpreadsheetApp.openById(c.records), sh = ss.getSheetByName(c.name), last = sh ? sh.getLastRow() : 0, list = [];
+  if (last > 1) {
+    var head = sh.getRange(1, 1, 1, sh.getLastColumn()).getDisplayValues()[0], from = Math.max(2, last - 99), v = sh.getRange(from, 1, last - from + 1, head.length).getDisplayValues(), k = function (h) { return head.indexOf(h); };
+    v.reverse().forEach(function (y) { var d; try { d = JSON.parse(y[k('Data')]); } catch (e) { return; } list.push({ at: tsOf_(y[k('Saved on')]), by: y[k('Saved by')], bad: Number(y[k('Problems')]) || 0, d: d }); });
+  }
+  return { ok: true, list: list, total: Math.max(0, last - 1), url: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + c.records + '/edit' + (sh ? '#gid=' + sh.getSheetId() : '') : '' };
+}
