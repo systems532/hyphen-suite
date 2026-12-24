@@ -2161,7 +2161,7 @@ function ckLog_(me, q) {
  * In-Process formats: production cards and planning sheets.
  * One tab per format in the records sheet; a saved card can be opened again and added to.
  * ===================================================================== */
-var IP_ = { outer: 'Outer Sheath Card', stranding: 'Stranding Card', insulation: 'Insulation Card', laying: 'Laying Card', armouring: 'Armouring Card', master: 'Master Card', label: 'Drum Label', daily: 'Daily Scheduling', weekly: 'Weekly Scheduling', ontime: 'On Time Delivery' };
+var IP_ = { outer: 'Outer Sheath Card', stranding: 'Stranding Card', insulation: 'Insulation Card', laying: 'Laying Card', armouring: 'Armouring Card', master: 'Master Card', label: 'Drum Label', tag: 'Cable Label (Colour)', daily: 'Daily Scheduling', weekly: 'Weekly Scheduling', ontime: 'On Time Delivery' };
 function ipDef_(me, key) {
   if (!IP_.hasOwnProperty(key)) throw new Error('Format not found.');
   var r = regFor_(me, 'in-process');
