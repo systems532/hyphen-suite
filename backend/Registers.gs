@@ -1,4 +1,3 @@
-
 /* =====================================================================
  * Registers: fast, read-only views over Google Form response sheets
  * (Incoming material, QC job cards, Dispatch, ...). Configured in the
@@ -18,8 +17,8 @@ function regFor_(me, id) {
   return r;
 }
 function bigPut_(key, obj, ttl) {
-  var s = JSON.stringify(obj), c = CacheService.getScriptCache(), parts = {}, n = Math.ceil(s.length / 90000);
-  for (var i = 0; i < n; i++) parts[key + '_' + i] = s.substr(i * 90000, 90000);
+  var s = JSON.stringify(obj), c = CacheService.getScriptCache(), parts = {}, n = Math.ceil(s.length / 30000); // 30,000 characters stay under the 100 KB cache limit, Hindi included
+  for (var i = 0; i < n; i++) parts[key + '_' + i] = s.substr(i * 30000, 30000);
   parts[key + '_n'] = String(n);
   try { c.putAll(parts, ttl); } catch (e) {}
 }
@@ -43,7 +42,7 @@ function regData_(r, fresh) {
     if (hit) {
       // Cheap change check (at most once a minute): reload only if the sheet was edited after our copy.
       if (Date.now() - hit.at < 120000 || c.get('chk_' + r.id)) return hit;
-      if (r.kind === 'mis') { if (Date.now() - hit.at < 900000) return hit; } else if (r.kind === 'comply' || r.kind === 'po' || r.kind === 'cost' || r.kind === 'md' || r.kind === 'pc' || r.kind === 'flip' || r.kind === 'flow' || r.kind === 'ea' || r.kind === 'ptask') { if (Date.now() - hit.at < 180000) return hit; } else {
+      if (r.kind === 'mis') { if (Date.now() - hit.at < 900000) return hit; } else if (r.kind === 'comply' || r.kind === 'po' || r.kind === 'cost' || r.kind === 'md' || r.kind === 'pc' || r.kind === 'flip' || r.kind === 'flow' || r.kind === 'ea') { if (Date.now() - hit.at < 180000) return hit; } else {
       var lu = 0; try { lu = DriveApp.getFileById(r.sheetId).getLastUpdated().getTime(); } catch (e) {}
       c.put('chk_' + r.id, '1', 60);
       if (lu && lu <= hit.at) return hit; }
@@ -1707,23 +1706,35 @@ function eaAlerts_(add, data, now, regId) {
 PO_T_.Suite_Log = ['at', 'user', 'task', 'action'];
 var PT_H_ = { n: ['Name'], em: ['Email of Person Accountable'], dp: ['Department'], id: ['Task ID'], f: ['Freq'], t: ['Task'], p: ['Planned', 'Plan', 'Planned Date'], a: ['Actual'], s: ['Status'], e2: ['Email'] };
 function ptCols_(h) { var c = {}; Object.keys(PT_H_).forEach(function (k) { c[k] = misCol_(h, PT_H_[k]); }); ['n', 'id', 't', 'p', 'a', 's'].forEach(function (k) { if (c[k] < 0) throw new Error('Column "' + PT_H_[k][0] + '" is missing in Master.'); }); return c; }
+/** Row from which the Actual column is filled by the sheet's own formula (looked up in the Consolidated tab). 0 = Actual is typed by hand. */
+function ptAuto_(ss, sh, c, last) {
+  if (last < 2 || !ss.getSheetByName('Consolidated')) return 0;
+  var f = sh.getRange(2, c.a + 1, last - 1, 1).getFormulas();
+  for (var i = 0; i < f.length; i++) if (/arrayformula/i.test(f[i][0]) && /consolidated/i.test(f[i][0])) return i + 2;
+  return 0;
+}
 function ptBuild_(r, key) {
-  var ss = SpreadsheetApp.openById(r.sheetId), now = Date.now();
-  var mt = misVals_(ss, 'Master'); if (!mt.v) throw new Error('The Master tab is missing in the checklist sheet.');
-  var c = ptCols_(mt.d[0]), s = function (v, n) { return String(v == null ? '' : v).trim().slice(0, n || 300); }, tasks = [];
-  for (var i = 1; i < mt.v.length; i++) {
-    var v = mt.v[i], d = mt.d[i], t = s(d[c.t], 300); if (!t) continue;
+  var now = Date.now(), ss = SpreadsheetApp.openById(r.sheetId), sh = ss.getSheetByName('Master');
+  if (!sh || sh.getLastRow() < 1) throw new Error('The Master tab is missing in the checklist sheet.');
+  // Only the columns in use, read once (the tab is 112 columns wide).
+  var c = ptCols_(sh.getRange(1, 1, 1, Math.min(sh.getLastColumn(), 40)).getDisplayValues()[0]), W = 0;
+  Object.keys(c).forEach(function (k) { if (c[k] + 1 > W) W = c[k] + 1; });
+  var vals = sh.getRange(1, 1, sh.getLastRow(), W).getValues(), s = function (v, n) { return String(v == null ? '' : v).trim().slice(0, n || 300); }, tasks = [];
+  for (var i = 1; i < vals.length; i++) {
+    var v = vals[i], t = s(v[c.t], 300); if (!t) continue;
     var p = eaDay_(v[c.p]); if (!p) continue;
-    tasks.push({ id: s(d[c.id], 20), n: s(d[c.n], 60), dp: c.dp >= 0 ? s(d[c.dp], 40) : '', f: c.f >= 0 ? s(d[c.f], 4).toUpperCase() : '', t: t.replace(/\s+/g, ' '), p: p, a: eaDay_(v[c.a]), s: /done|yes|complete/i.test(s(d[c.s], 20)) ? 1 : 0 });
+    var a = eaDay_(v[c.a]);
+    // Done = marked Done, or an Actual date is there (that is how the checklist form records it).
+    tasks.push({ id: s(v[c.id], 20), n: s(v[c.n], 60), dp: c.dp >= 0 ? s(v[c.dp], 40) : '', f: c.f >= 0 ? s(v[c.f], 4).toUpperCase() : '', t: t.replace(/\s+/g, ' '), p: p, a: a, s: a || /done|yes|complete/i.test(s(v[c.s], 20)) ? 1 : 0 });
   }
-  var dl = misVals_(ss, 'Doer List'), doers = [];
-  for (var k = 1; k < (dl.d || []).length; k++) { var nm = s(dl.d[k][0], 60); if (nm) doers.push({ name: nm, dept: s(dl.d[k][1], 40), email: s(dl.d[k][2], 80) }); }
-  var data = { kind: 'ptask', at: now, rows: [], tasks: tasks, doers: doers };
+  var dsh = ss.getSheetByName('Doer List'), dn = dsh ? dsh.getLastRow() : 0, doers = [];
+  if (dn > 1) dsh.getRange(2, 1, dn - 1, 3).getDisplayValues().forEach(function (d) { var nm = s(d[0], 60); if (nm) doers.push({ name: nm, dept: s(d[1], 40), email: s(d[2], 80) }); });
+  var data = { kind: 'ptask', v: 2, at: now, rows: [], tasks: tasks, doers: doers };
   bigPut_(key, data, REG_TTL);
   return data;
 }
 function ptQuery_(me, r, data) {
-  return { ok: true, kind: 'ptask', reg: { id: r.id, title: r.title }, tasks: data.tasks, doers: data.doers, today: misDay_(Date.now()), me: me.name, admin: me.role === 'admin', sheetUrl: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '', at: data.at };
+  return { ok: true, kind: 'ptask', v: 2, reg: { id: r.id, title: r.title }, tasks: data.tasks, doers: data.doers, today: misDay_(Date.now()), me: me.name, admin: me.role === 'admin', sheetUrl: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + r.sheetId + '/edit' : '', at: data.at };
 }
 function ptSave_(me, q) {
   var r = regFor_(me, q.id); if (r.kind !== 'ptask') throw new Error('Not the personal task list.');
@@ -1736,11 +1747,19 @@ function ptSave_(me, q) {
     var findRow = function (id) { for (var i = 0; i < ids.length; i++) if (String(ids[i][0]).trim() === id) return i + 2; return 0; };
     var logSh = poSheet_(ss, 'Suite_Log'), log = function (id, a) { logSh.appendRow([new Date(), me.name, id, a]); };
     if (op === 'done' || op === 'undo') {
+      // Where Actual comes from a formula, never type into it: record the task in Consolidated, like the form does.
+      var auto = ptAuto_(ss, sh, c, last), con = auto ? ss.getSheetByName('Consolidated') : null;
       var list = (Array.isArray(f.ids) ? f.ids : [f.id]).map(function (x) { return txt(x, 20); }).filter(Boolean).slice(0, 50), n = 0;
       if (!list.length) throw new Error('No task chosen.');
       list.forEach(function (id) {
         var row = findRow(id); if (!row) return;
-        if (op === 'done') { sh.getRange(row, c.a + 1).setValue(poDate_(today)); sh.getRange(row, c.s + 1).setValue('Done'); }
+        if (auto && row >= auto) {
+          var cn = con.getLastRow(), cid = cn > 1 ? con.getRange(2, 1, cn - 1, 1).getDisplayValues() : [], at = [];
+          cid.forEach(function (y, i) { if (String(y[0]).trim() === id) at.push(i + 2); });
+          if (op === 'done') { if (!at.length) con.appendRow([/^\d+$/.test(id) ? Number(id) : id, new Date()]); }
+          else { for (var z = at.length - 1; z >= 0; z--) con.deleteRow(at[z]); if (sh.getRange(row, c.s + 1).getValue() !== '') sh.getRange(row, c.s + 1).clearContent(); }
+        }
+        else if (op === 'done') { sh.getRange(row, c.a + 1).setValue(poDate_(today)); sh.getRange(row, c.s + 1).setValue('Done'); }
         else { sh.getRange(row, c.a + 1).clearContent(); sh.getRange(row, c.s + 1).clearContent(); }
         log(id, op === 'done' ? 'Done' : 'Reopened'); n++;
       });
@@ -1763,8 +1782,12 @@ function ptSave_(me, q) {
         dates.push(Math.floor(x.getTime() / 864e5));
       }
       var maxId = 0; ids.forEach(function (y) { var v = parseInt(y[0], 10); if (v > maxId) maxId = v; });
-      var rows = dates.map(function (dd, j) { var row = head.map(function () { return ''; }); row[c.n] = who; if (c.em >= 0) row[c.em] = em; if (c.dp >= 0) row[c.dp] = dept; row[c.id] = maxId + 1 + j; if (c.f >= 0) row[c.f] = fq === 'O' ? 'O' : fq; row[c.t] = task; row[c.p] = poDate_(dd); if (c.e2 >= 0) row[c.e2] = em; return row; });
-      sh.getRange(last + 1, 1, rows.length, W).setValues(rows);
+      var rows = dates.map(function (dd, j) { var row = head.map(function () { return ''; }); row[c.n] = who; if (c.em >= 0) row[c.em] = em; if (c.dp >= 0) row[c.dp] = dept; row[c.id] = maxId + 1 + j; if (c.f >= 0) row[c.f] = fq === 'O' ? 'O' : fq; row[c.t] = task; row[c.p] = poDate_(dd); return row; });
+      // First free row = after the last Task ID (formula columns run further down). Formula columns are left alone.
+      var end = 1; ids.forEach(function (y, i) { if (String(y[0]).trim()) end = i + 2; });
+      var N = Math.max(c.n, c.em, c.dp, c.id, c.f, c.t, c.p) + 1, need = end + rows.length - sh.getMaxRows(); if (need > 0) sh.insertRowsAfter(sh.getMaxRows(), need);
+      sh.getRange(end + 1, 1, rows.length, N).setValues(rows.map(function (x) { return x.slice(0, N); }));
+      if (c.e2 >= N && !sh.getRange(1, c.e2 + 1).getFormula()) sh.getRange(end + 1, c.e2 + 1, rows.length, 1).setValues(rows.map(function () { return [em]; }));
       try { var tl = ss.getSheetByName('Task List'); if (tl) tl.appendRow([task, who, dept, fq, poDate_(d0), 'Sent']); } catch (e) {}
       log(String(maxId + 1), 'Added (' + fq + ', ' + rows.length + ' dates): ' + task.slice(0, 80));
       msg = rows.length > 1 ? 'Task added · ' + rows.length + ' dates planned' : 'Task added';
@@ -1775,11 +1798,12 @@ function ptSave_(me, q) {
     } else if (op === 'stop') {
       if (me.role !== 'admin') throw new Error('Only an admin can stop a task.');
       var tk = norm_(f.t), who2 = norm_(f.doer), vals = last > 1 ? sh.getRange(2, 1, last - 1, W).getValues() : [], del = [];
-      vals.forEach(function (v, i) { if (norm_(v[c.t]) === tk && norm_(v[c.n]) === who2 && !/done/i.test(String(v[c.s])) && eaDay_(v[c.p]) > today) del.push(i + 2); });
+      vals.forEach(function (v, i) { if (norm_(v[c.t]) === tk && norm_(v[c.n]) === who2 && !/done/i.test(String(v[c.s])) && !v[c.a] && eaDay_(v[c.p]) > today) del.push(i + 2); });
       for (var z = del.length - 1; z >= 0; z--) sh.deleteRow(del[z]);
       log('', 'Stopped "' + String(f.t).slice(0, 80) + '" · removed ' + del.length + ' future dates'); msg = del.length + ' future date' + (del.length === 1 ? '' : 's') + ' removed';
     } else throw new Error('Unknown action.');
     try { CacheService.getScriptCache().remove('alerts'); } catch (e) {}
+    SpreadsheetApp.flush();
     var out = ptQuery_(me, r, ptBuild_(r, 'reg_' + r.id)); out.msg = msg; return out;
   } finally { lock.releaseLock(); }
 }
