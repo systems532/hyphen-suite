@@ -103,6 +103,7 @@ function list_(s) { s = String(s || ''); return s.split(s.indexOf('|') >= 0 ? '|
 
 /** Main register query: filters, search, stats, facets and one page of rows. */
 function regQuery_(me, q) {
+  if (q.id === 'in-process') { var r0 = regFor_(me, q.id); return { ok: true, kind: 'forms', reg: { id: r0.id, title: r0.title }, rows: [], stats: { total: 0 }, at: Date.now() }; }
   var r = regFor_(me, q.id), data = regData_(r, !!q.fresh && !q.offset), rows = data.rows;
   if (r.kind === 'score') return scoreQuery_(me, r, data, q);
   if (r.kind === 'attend') return attendQuery_(me, r, data, q);
@@ -2152,6 +2153,61 @@ function ckLog_(me, q) {
   if (last > 1) {
     var head = sh.getRange(1, 1, 1, sh.getLastColumn()).getDisplayValues()[0], from = Math.max(2, last - 99), v = sh.getRange(from, 1, last - from + 1, head.length).getDisplayValues(), k = function (h) { return head.indexOf(h); };
     v.reverse().forEach(function (y) { var d; try { d = JSON.parse(y[k('Data')]); } catch (e) { return; } list.push({ at: tsOf_(y[k('Saved on')]), by: y[k('Saved by')], bad: Number(y[k('Problems')]) || 0, d: d }); });
+  }
+  return { ok: true, list: list, total: Math.max(0, last - 1), url: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + c.records + '/edit' + (sh ? '#gid=' + sh.getSheetId() : '') : '' };
+}
+
+/* =====================================================================
+ * In-Process formats: production cards and planning sheets.
+ * One tab per format in the records sheet; a saved card can be opened again and added to.
+ * ===================================================================== */
+var IP_ = { outer: 'Outer Sheath Card', stranding: 'Stranding Card', insulation: 'Insulation Card', laying: 'Laying Card', armouring: 'Armouring Card', master: 'Master Card', label: 'Drum Label', daily: 'Daily Scheduling', weekly: 'Weekly Scheduling', ontime: 'On Time Delivery' };
+function ipDef_(me, key) {
+  if (!IP_.hasOwnProperty(key)) throw new Error('Format not found.');
+  var r = regFor_(me, 'in-process');
+  if (me.role !== 'admin' && !allowed_(me, rows_('Apps')).some(function (i) { return i.url === '#reg:in-process/' + key; })) throw new Error('You do not have access to this format.');
+  if (!r.sheetId) throw new Error('The records sheet is not set up yet.');
+  return { name: IP_[key], records: r.sheetId };
+}
+function ipSave_(me, q) {
+  var c = ipDef_(me, String(q.key || '')), id = String(q.rid || ''), rev = Math.max(0, Number(q.rev) || 0), d = q.d || {}, rows = Math.max(0, Math.min(500, Number(q.rows) || 0));
+  if (!/^ip[\w-]{8,40}$/.test(id)) throw new Error('Bad record.');
+  var data = JSON.stringify({ f: d.f && typeof d.f === 'object' ? d.f : {}, t: d.t && typeof d.t === 'object' ? d.t : {} });
+  if (data.length > 45000) throw new Error('This format has too much text to save.');
+  var own = ['Saved on', 'Saved by', 'Last changed', 'Changed by', 'Rows filled', 'Record ID', 'Version', 'Data'], val = {}, labels = [];
+  (Array.isArray(q.cols) ? q.cols : []).slice(0, 50).forEach(function (x) { var l = String(x && x[0] || '').trim().slice(0, 80); if (!l || own.indexOf(l) >= 0 || labels.indexOf(l) >= 0) return; labels.push(l); var v = String(x[1] == null ? '' : x[1]).trim().slice(0, 9000); val[l] = v.charAt(0) === '=' ? "'" + v : v; });
+  var now = new Date(), stamp = Utilities.formatDate(now, TZ, 'dd/MM/yyyy HH:mm'), out = rev + 1;
+  var lock = LockService.getScriptLock(); lock.waitLock(20000);
+  try {
+    var ss = SpreadsheetApp.openById(c.records), sh = ss.getSheetByName(c.name) || ss.insertSheet(c.name);
+    var want = own.slice(0, 4).concat(labels, own.slice(4)), last = sh.getLastRow(), head = last ? sh.getRange(1, 1, 1, sh.getLastColumn()).getDisplayValues()[0] : [], add = want.filter(function (h) { return head.indexOf(h) < 0; });
+    if (add.length) {
+      var at = head.length; head = head.concat(add);
+      if (head.length > sh.getMaxColumns()) sh.insertColumnsAfter(sh.getMaxColumns(), head.length - sh.getMaxColumns());
+      sh.getRange(1, at + 1, 1, add.length).setValues([add]).setFontWeight('bold').setBackground('#dbeafe').setWrap(true).setVerticalAlignment('top');
+      if (!at) { sh.setFrozenRows(1); sh.setFrozenColumns(2); ['Record ID', 'Version', 'Data'].forEach(function (h) { sh.hideColumns(head.indexOf(h) + 1); }); }
+    }
+    last = Math.max(sh.getLastRow(), 1); var k = function (h) { return head.indexOf(h); }, hit = 0;
+    if (last > 1) { var ids = sh.getRange(2, k('Record ID') + 1, last - 1, 1).getDisplayValues(); for (var i = ids.length - 1; i >= 0; i--) if (ids[i][0] === id) { hit = i + 2; break; } }
+    var cur = hit ? sh.getRange(hit, 1, 1, head.length).getDisplayValues()[0] : head.map(function () { return ''; });
+    if (hit) {
+      var have = Number(cur[k('Version')]) || 1;
+      if (have === out && cur[k('Data')] === data) return { ok: true, at: now.getTime(), by: me.name, rev: have }; // the same save sent twice
+      if (have !== rev) throw new Error((cur[k('Changed by')] || 'Someone') + ' has added to this card after you opened it. Open it again from Past records and add your entries there.');
+    } else out = 1;
+    var row = { 'Saved on': hit ? cur[k('Saved on')] : stamp, 'Saved by': hit ? cur[k('Saved by')] : me.name, 'Last changed': stamp, 'Changed by': me.name, 'Rows filled': String(rows), 'Record ID': id, 'Version': String(out), 'Data': data };
+    labels.forEach(function (l) { row[l] = val[l]; });
+    var to = hit || last + 1; if (to > sh.getMaxRows()) sh.insertRowsAfter(sh.getMaxRows(), 200);
+    sh.getRange(to, 1, 1, head.length).setNumberFormat('@').setValues([head.map(function (h, i) { return row[h] == null ? cur[i] : row[h]; })]);
+  } finally { try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); } }
+  return { ok: true, at: now.getTime(), by: me.name, rev: out };
+}
+function ipLog_(me, q) {
+  var c = ipDef_(me, String(q.key || '')), ss = SpreadsheetApp.openById(c.records), sh = ss.getSheetByName(c.name), last = sh ? sh.getLastRow() : 0, list = [];
+  if (last > 1) {
+    var head = sh.getRange(1, 1, 1, sh.getLastColumn()).getDisplayValues()[0], from = Math.max(2, last - 99), v = sh.getRange(from, 1, last - from + 1, head.length).getDisplayValues(), k = function (h) { return head.indexOf(h); };
+    v.forEach(function (y) { var d; try { d = JSON.parse(y[k('Data')]); } catch (e) { return; } list.push({ id: y[k('Record ID')], rev: Number(y[k('Version')]) || 1, at: tsOf_(y[k('Last changed')]), by: y[k('Changed by')], d: { f: d.f || {}, t: d.t || {} } }); });
+    list.reverse(); list.sort(function (a, b) { return b.at - a.at; });
   }
   return { ok: true, list: list, total: Math.max(0, last - 1), url: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + c.records + '/edit' + (sh ? '#gid=' + sh.getSheetId() : '') : '' };
 }
