@@ -103,6 +103,7 @@ function list_(s) { s = String(s || ''); return s.split(s.indexOf('|') >= 0 ? '|
 
 /** Main register query: filters, search, stats, facets and one page of rows. */
 function regQuery_(me, q) {
+  if (q.id === 'sop') return { ok: true, kind: 'sop', reg: { id: 'sop', title: 'SOP', filters: [] }, rows: [], stats: { total: 0 }, at: Date.now() };
   if (q.id === 'in-process') { var r0 = regFor_(me, q.id); return { ok: true, kind: 'forms', reg: { id: r0.id, title: r0.title }, rows: [], stats: { total: 0 }, at: Date.now() }; }
   var r = regFor_(me, q.id), data = regData_(r, !!q.fresh && !q.offset), rows = data.rows;
   if (r.kind === 'score') return scoreQuery_(me, r, data, q);
@@ -2210,4 +2211,68 @@ function ipLog_(me, q) {
     list.reverse(); list.sort(function (a, b) { return b.at - a.at; });
   }
   return { ok: true, list: list, total: Math.max(0, last - 1), url: me.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + c.records + '/edit' + (sh ? '#gid=' + sh.getSheetId() : '') : '' };
+}
+
+/* ---------------- SOP reader ----------------
+   Reads the original Word file (or Google Doc) of an SOP card and sends its XML to the page, which draws it.
+   Nothing is copied: a change in the original shows on the next open. Pictures are sent one by one. */
+var SOP_FOLDER_ = 'card_eb52bc43418f4817b54926697712be91', SOP_DOCX_ = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+var SOP_LINKS_ = { // the QR codes printed in a file, as buttons
+  '1yuRNFWNcdDg4Wv6BIEDUSb_5T9Bf8TET': [
+    { k: 'yt', t: 'Watch video 1', u: 'https://www.youtube.com/watch?v=eabGj_CARrM' },
+    { k: 'yt', t: 'Watch video 2', u: 'https://youtu.be/Il7G2s4ZMTQ' },
+    { k: 'ppt', t: 'Open the PPT', u: 'https://drive.google.com/file/d/1GaeZYFHk67QH7lBls9NxfLovvafu6x7q/view' }]
+};
+function sopFile_(me, id) {
+  var all = rows_('Apps'), by = {}; all.forEach(function (x) { by[x.id] = x; });
+  var c = allowed_(me, all).filter(function (x) { return x.id === id && x.type !== 'folder'; })[0];
+  if (!c) throw new Error('You do not have access to this SOP.');
+  var p = by[c.parent], n = 0, ok = false;
+  while (p && n++ < 9) { if (p.id === SOP_FOLDER_) { ok = true; break; } p = by[p.parent]; }
+  var m = String(c.url || '').match(/^https:\/\/(?:docs|drive)\.google\.com\/(?:document|file)\/d\/([\w-]{20,})/);
+  if (!ok || !m) throw new Error('This card is not an SOP file.');
+  try { return DriveApp.getFileById(m[1]); } catch (e) { throw new Error('The original file was not found in Drive.'); }
+}
+function sopZip_(f) {
+  var t = f.getMimeType(), b;
+  if (t === SOP_DOCX_) b = f.getBlob();
+  else if (t === MimeType.GOOGLE_DOCS) {
+    var r = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files/' + f.getId() + '/export?mimeType=' + encodeURIComponent(SOP_DOCX_), { headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() }, muteHttpExceptions: true });
+    if (r.getResponseCode() !== 200) throw new Error('This file could not be read here. Please open the original file.');
+    b = r.getBlob();
+  } else throw new Error('This file can only be seen in the original. Please open the original file.');
+  return Utilities.unzip(b.setContentType('application/zip'));
+}
+function sopDoc_(me, q) {
+  var f = sopFile_(me, q.card), mod = f.getLastUpdated().getTime(), id = f.getId(), key = 'sop1_' + id + '_' + mod;
+  if (Number(q.mod) === mod) return { ok: true, same: true };
+  var d = bigGet_(key);
+  if (!d) {
+    d = { x: '', n: '', r: {} };
+    sopZip_(f).forEach(function (b) {
+      var n = b.getName();
+      if (n === 'word/document.xml') d.x = sopSlim_(b.getDataAsString('UTF-8'));
+      else if (n === 'word/numbering.xml') d.n = sopSlim_(b.getDataAsString('UTF-8'));
+      else if (n === 'word/_rels/document.xml.rels') (b.getDataAsString('UTF-8').match(/<Relationship\s[^>]*>/g) || []).forEach(function (t) {
+        var g = function (k) { return (t.match(new RegExp('\\s' + k + '="([^"]*)"')) || [])[1] || ''; }, y = g('Type');
+        if (/\/(image|hyperlink)$/.test(y)) d.r[g('Id')] = g('Target').replace(/&amp;/g, '&');
+      });
+    });
+    if (!d.x) throw new Error('This file could not be read here. Please open the original file.');
+    bigPut_(key, d, 21600);
+  }
+  return { ok: true, mod: mod, x: d.x, n: d.n, r: d.r, links: SOP_LINKS_[id] || [] };
+}
+// Removes the parts of Word's XML that the page never uses, to keep the answer small.
+function sopSlim_(s) {
+  return s.replace(/<mc:Fallback>[\s\S]*?<\/mc:Fallback>/g, '').replace(/<w:(tblBorders|tcBorders|tblCellMar|tcMar|sectPr)\b(?:[^>]*\/>|[\s\S]*?<\/w:\1>)/g, '')
+    .replace(/<w:(?:rFonts|lang|szCs|bCs|iCs|ind|noProof|proofErr|bookmarkStart|bookmarkEnd|lastRenderedPageBreak|kern|tblLook|tcW|tblW|vAlign|trHeight|cantSplit|contextualSpacing|keepNext|keepLines|widowControl|snapToGrid|tblInd|tblLayout|cs|nsid|tmpl|multiLevelType|lvlJc|lvlText)\b[^>]*\/>/g, '')
+    .replace(/\s(?:w:rsid\w*|w14:\w+|w15:\w+|wp14:\w+|w16\w*:\w+)="[^"]*"/g, '').replace(/<w:rPr>\s*<\/w:rPr>/g, '');
+}
+function sopImg_(me, q) {
+  var n = String(q.name || ''); if (!/^media\/[\w.-]+\.(png|jpe?g|gif|webp)$/i.test(n)) throw new Error('Picture not found.');
+  var f = sopFile_(me, q.card), b = sopZip_(f).filter(function (x) { return x.getName() === 'word/' + n; })[0];
+  if (!b) throw new Error('Picture not found.');
+  var e = n.split('.').pop().toLowerCase();
+  return { ok: true, mime: 'image/' + (e === 'jpg' ? 'jpeg' : e), data: Utilities.base64Encode(b.getBytes()) };
 }
