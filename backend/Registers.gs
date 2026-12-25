@@ -196,7 +196,7 @@ function saveRegister_(me, r) {
 /** Time trigger: keeps every register warm so staff never wait for a cold sheet read. */
 function warmRegisters() {
   registers_().forEach(function (r) { try { regData_(r, true); } catch (e) { console.warn('warm ' + r.id + ': ' + e); } });
-  try { alerts_({ role: 'admin' }, true); } catch (e) { console.warn('alerts: ' + e); }
+  try { var al = alerts_({ role: 'admin' }, true).alerts; pushTick_(al); } catch (e) { console.warn('alerts: ' + e); }
 }
 /** Run once from the editor to install the 10-minute warm-up trigger. */
 function installWarmTrigger() {
@@ -1806,6 +1806,7 @@ function eaSave_(me, q) {
     try { CacheService.getScriptCache().remove('alerts'); } catch (e) {}
     var data = eaBuild_(r, 'reg_' + r.id), out = eaQuery_(me, r, data);
     out.msg = msg; Object.keys(res).forEach(function (k) { out[k] = res[k]; });
+    if (op === 'add') pushTask_(me, who, (data.doers.filter(function (x) { return x.key === who || norm_(x.name) === norm_(String(who).split(' - ')[0]); })[0] || {}).email, list, r.id);
     return out;
   } finally { try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); } }
 }
@@ -1925,7 +1926,7 @@ function ptSave_(me, q) {
     } else throw new Error('Unknown action.');
     try { CacheService.getScriptCache().remove('alerts'); } catch (e) {}
     SpreadsheetApp.flush();
-    var out = ptQuery_(me, r, ptBuild_(r, 'reg_' + r.id)); out.msg = msg; return out;
+    var out = ptQuery_(me, r, ptBuild_(r, 'reg_' + r.id)); out.msg = msg; if (op === 'add') pushTask_(me, who, em, [task], r.id); return out;
   } finally { lock.releaseLock(); }
 }
 function ptAlerts_(add, data, now, regId, title) {
@@ -2278,4 +2279,157 @@ function sopImg_(me, q) {
   if (!b) throw new Error('Picture not found.');
   var e = n.split('.').pop().toLowerCase();
   return { ok: true, mime: 'image/' + (e === 'jpg' ? 'jpeg' : e), data: Utilities.base64Encode(b.getBytes()) };
+}
+
+/* ---------------- Phone notifications (Web Push) ----------------
+   Each phone that presses "Turn on" is kept in Script Properties (push_<id>). To alert someone, the message is
+   put in that phone's queue (pq_<id>) and the phone's own push service is asked to wake the Suite, which then
+   collects the message from here. So the text never passes through anyone else. The signing key is made here
+   on first use and never leaves this project. */
+var PUSH_OK_ = /^https:\/\/(fcm\.googleapis\.com|updates\.push\.services\.mozilla\.com|web\.push\.apple\.com|[\w-]+\.notify\.windows\.com)\//;
+var EC_ = { p: BigInt('0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff'), n: BigInt('0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551'), x: BigInt('0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296'), y: BigInt('0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5') };
+function ecMod_(a, m) { var r = a % m; return r < BigInt(0) ? r + m : r; }
+function ecInv_(a, m) { var z = BigInt(0), r0 = m, r1 = ecMod_(a, m), t0 = z, t1 = BigInt(1); while (r1 !== z) { var q = r0 / r1, r = r0 - q * r1, t = t0 - q * t1; r0 = r1; r1 = r; t0 = t1; t1 = t; } return ecMod_(t0, m); }
+function ecMul_(k) { // k * G, in Jacobian coordinates
+  var p = EC_.p, B = BigInt, z0 = B(0), X = z0, Y = B(1), Z = z0, m = function (a) { return ecMod_(a, p); };
+  k.toString(2).split('').forEach(function (bit) {
+    if (Z !== z0) { var d = m(Z * Z), g = m(Y * Y), b = m(X * g), a = m(B(3) * (X - d) * (X + d)), x3 = m(a * a - B(8) * b); Z = m((Y + Z) * (Y + Z) - g - d); Y = m(a * (B(4) * b - x3) - B(8) * g * g); X = x3; }
+    if (bit !== '1') return;
+    if (Z === z0) { X = EC_.x; Y = EC_.y; Z = B(1); return; }
+    var zz = m(Z * Z), u = m(EC_.x * zz), s = m(EC_.y * Z * zz), h = m(u - X), r = m(s - Y), hh = m(h * h), v = m(X * hh), h3 = m(h * hh), x = m(r * r - h3 - B(2) * v);
+    Y = m(r * (v - x) - Y * h3); X = x; Z = m(Z * h);
+  });
+  var i = ecInv_(Z, p), i2 = m(i * i); return [m(X * i2), m(Y * i2 * i)];
+}
+function pushHex_(bytes) { return bytes.map(function (b) { return ('0' + (b & 255).toString(16)).slice(-2); }).join(''); }
+function pushSha_(s) { return pushHex_(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, s, Utilities.Charset.UTF_8)); }
+function pushB64_(hex) { var a = []; for (var i = 0; i < hex.length; i += 2) { var b = parseInt(hex.substr(i, 2), 16); a.push(b > 127 ? b - 256 : b); } return Utilities.base64EncodeWebSafe(a).replace(/=+$/, ''); }
+function pushRand_() { var s = ''; for (var i = 0; i < 4; i++) s += Utilities.getUuid(); return ecMod_(BigInt('0x' + pushSha_(s) + pushSha_(s + 'b').slice(0, 16)), EC_.n - BigInt(1)) + BigInt(1); }
+function pushPad_(n) { return ('0'.repeat(64) + n.toString(16)).slice(-64); }
+function pushKeys_() {
+  var props = PropertiesService.getScriptProperties(), k = props.getProperty('push_vapid');
+  if (!k) {
+    var lock = LockService.getScriptLock(); lock.waitLock(10000);
+    try { k = props.getProperty('push_vapid'); if (!k) { var d = pushRand_(), q = ecMul_(d); k = JSON.stringify({ d: pushPad_(d), pub: pushB64_('04' + pushPad_(q[0]) + pushPad_(q[1])) }); props.setProperty('push_vapid', k); } } finally { lock.releaseLock(); }
+  }
+  return JSON.parse(k);
+}
+function pushSign_(msg, dHex) {
+  var n = EC_.n, z = BigInt('0x' + pushSha_(msg)), d = BigInt('0x' + dHex), r = BigInt(0), s = r;
+  while (r === BigInt(0) || s === BigInt(0)) { var k = pushRand_(); r = ecMod_(ecMul_(k)[0], n); s = ecMod_(ecInv_(k, n) * (z + r * d), n); }
+  return pushB64_(pushPad_(r) + pushPad_(s));
+}
+function pushAuth_(ep) {
+  var aud = ep.match(/^https:\/\/[^\/]+/)[0], K = pushKeys_(), c = CacheService.getScriptCache(), ck = 'vapid_' + aud, t = c.get(ck);
+  if (!t) {
+    var e = function (o) { return Utilities.base64EncodeWebSafe(JSON.stringify(o)).replace(/=+$/, ''); };
+    var h = e({ typ: 'JWT', alg: 'ES256' }) + '.' + e({ aud: aud, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: 'mailto:systems@hyphencables.com' });
+    t = h + '.' + pushSign_(h, K.d); c.put(ck, t, 21600);
+  }
+  return 'vapid t=' + t + ', k=' + K.pub;
+}
+function pushId_(ep) { return pushSha_(String(ep)).slice(0, 24); }
+function pushStaff_() { return PropertiesService.getScriptProperties().getProperty('pushcfg_staff') === '1'; }
+function pushMay_(me) { return me.role === 'admin' || pushStaff_(); }
+function pushSubs_() {
+  var all = PropertiesService.getScriptProperties().getProperties(), out = [];
+  Object.keys(all).forEach(function (k) { if (/^push_[0-9a-f]{24}$/.test(k)) try { var s = JSON.parse(all[k]); s.id = k.slice(5); out.push(s); } catch (e) {} });
+  return out;
+}
+function pushDrop_(id) { var p = PropertiesService.getScriptProperties(); p.deleteProperty('push_' + id); p.deleteProperty('pq_' + id); }
+function pushApi_(me, q) {
+  var a = q.action, props = PropertiesService.getScriptProperties(), ep = String(q.ep || '');
+  if (a === 'pushOff') { if (ep) pushDrop_(pushId_(ep)); return { ok: true }; }
+  if (!pushMay_(me)) throw new Error('Notifications are not switched on for staff yet.');
+  if (a === 'pushOn') {
+    if (!PUSH_OK_.test(ep) || ep.length > 1000) throw new Error('This browser is not supported for notifications.');
+    var mine = pushSubs_().filter(function (s) { return s.uid === me.id; }).sort(function (x, y) { return x.at - y.at; });
+    while (mine.length > 9) pushDrop_(mine.shift().id);
+    props.setProperty('push_' + pushId_(ep), JSON.stringify({ uid: me.id, ep: ep, ua: String(q.ua || '').slice(0, 60), at: Date.now(), tk: pushSha_(q.token).slice(0, 16) }));
+  } else if (a === 'pushTest') {
+    var n = pushTo_([me.id], [{ t: 'Hyphen Suite', b: 'Test theek hai. Ab alert is phone par aayenge.', u: './', g: 'test' }], q.ep ? pushId_(ep) : '');
+    if (!n) throw new Error('The test could not be sent. Turn notifications off and on again.');
+    return { ok: true, n: n };
+  } else if (a === 'pushStaff') {
+    if (me.role !== 'admin') throw new Error('Not allowed');
+    props.setProperty('pushcfg_staff', q.on ? '1' : '0'); log_(me.name, 'Phone notifications for staff ' + (q.on ? 'on' : 'off'));
+  }
+  return { ok: true, key: pushKeys_().pub, staff: pushStaff_(), devs: pushSubs_().filter(function (s) { return s.uid === me.id; }).map(function (s) { return { id: s.id, ua: s.ua, at: s.at }; }), here: ep ? !!props.getProperty('push_' + pushId_(ep)) : false };
+}
+// Called by the phone itself when it is woken. Its push address is long, random and known only to it and to us.
+function pushPull_(q) {
+  var ep = String(q.ep || ''), id = pushId_(ep), props = PropertiesService.getScriptProperties();
+  if (!PUSH_OK_.test(ep) || !props.getProperty('push_' + id)) return { ok: true, list: [] };
+  var l = []; try { l = JSON.parse(props.getProperty('pq_' + id) || '[]'); } catch (e) {}
+  props.deleteProperty('pq_' + id);
+  return { ok: true, list: l.filter(function (m) { return m.at > Date.now() - 864e5; }) };
+}
+// Sends messages [{t: title, b: text, u: page to open, g: group}] to every phone of these users. Returns how many phones were reached.
+function pushTo_(uids, msgs, only) {
+  if (!msgs.length) return 0;
+  var act = {}; rows_('Users').forEach(function (u) { if (truthy_(u.active) && pushMay_(u)) act[u.id] = 1; });
+  var subs = pushSubs_().filter(function (s) { return uids.indexOf(s.uid) >= 0 && act[s.uid] && (!only || s.id === only); });
+  if (!subs.length) return 0;
+  var props = PropertiesService.getScriptProperties(), now = Date.now();
+  subs.forEach(function (s) {
+    var l = []; try { l = JSON.parse(props.getProperty('pq_' + s.id) || '[]'); } catch (e) {}
+    msgs.forEach(function (m) { l = l.filter(function (x) { return x.g !== m.g; }); l.push({ t: String(m.t).slice(0, 120), b: String(m.b || '').slice(0, 500), u: m.u || './', g: m.g || 'hs', at: now }); });
+    props.setProperty('pq_' + s.id, JSON.stringify(l.slice(-6)));
+  });
+  var rs = UrlFetchApp.fetchAll(subs.map(function (s) { return { url: s.ep, method: 'post', payload: '', headers: { TTL: '86400', Urgency: 'high', Authorization: pushAuth_(s.ep) }, muteHttpExceptions: true }; })), n = 0;
+  rs.forEach(function (r, i) { var c = r.getResponseCode(); if (c >= 200 && c < 300) n++; else if (c === 404 || c === 410) pushDrop_(subs[i].id); else console.warn('push ' + c + ' ' + String(r.getContentText()).slice(0, 200)); });
+  return n;
+}
+// The task lists use a name or an email for each person; only an exact match counts.
+function pushUser_(name, email) {
+  var nm = norm_(String(name || '').split(' - ')[0]), em = String(email || '').trim().toLowerCase();
+  return rows_('Users').filter(function (u) { return truthy_(u.active) && (em && String(u.email).trim().toLowerCase() === em || nm && norm_(u.name) === nm); })[0] || null;
+}
+function pushMine_(today) { // user id -> open tasks due today or late
+  var out = {};
+  registers_().forEach(function (r) {
+    if (r.kind !== 'ea' && r.kind !== 'ptask') return;
+    try {
+      var d = regData_(r, false), mail = {}, who = {}; (d.doers || []).forEach(function (x) { mail[norm_(String(x.name).split(' - ')[0])] = x.email; });
+      d.tasks.forEach(function (t) {
+        var day = r.kind === 'ea' ? t.l : t.p, open = r.kind === 'ea' ? t.s === 'P' : !t.s; if (!open || !day || day > today) return;
+        if (!(t.n in who)) who[t.n] = pushUser_(t.n, mail[norm_(String(t.n).split(' - ')[0])]);
+        var u = who[t.n]; if (u) (out[u.id] = out[u.id] || []).push({ t: t.t, late: today - day, reg: r.id });
+      });
+    } catch (e) { console.warn('push ' + r.id + ': ' + e); }
+  });
+  return out;
+}
+// Runs with the 10-minute timer. Once a day from 9:30 (not on Sunday) a summary; later only new critical alerts.
+function pushTick_(alerts) {
+  if (!pushSubs_().length) return;
+  var props = PropertiesService.getScriptProperties(), now = Date.now(), day = Utilities.formatDate(new Date(now), TZ, 'yyyy-MM-dd'), hr = Number(Utilities.formatDate(new Date(now), TZ, 'H')) + Number(Utilities.formatDate(new Date(now), TZ, 'm')) / 60, dow = Number(Utilities.formatDate(new Date(now), TZ, 'u'));
+  if (hr < 9.5 || hr > 20.5) return;
+  var st = {}; try { st = JSON.parse(props.getProperty('pushcfg_day') || '{}'); } catch (e) {}
+  var first = st.d !== day; if (first) st = { d: day, ids: [] };
+  var crit = alerts.filter(function (a) { return a.sev === 'critical'; }), warn = alerts.filter(function (a) { return a.sev === 'warning'; });
+  var fresh = crit.filter(function (a) { return st.ids.indexOf(a.id) < 0; });
+  if (!first && !fresh.length) return;
+  st.ids = st.ids.concat(fresh.map(function (a) { return a.id; })).slice(-80);
+  props.setProperty('pushcfg_day', JSON.stringify(st)); // saved first, so a failed send is never repeated every 10 minutes
+  var admins = rows_('Users').filter(function (u) { return u.role === 'admin' && truthy_(u.active); }).map(function (u) { return u.id; });
+  if (first) {
+    if (dow === 7) return;
+    var top = crit.concat(warn);
+    if (top.length) pushTo_(admins, [{ t: 'Aaj ke alert: ' + (crit.length ? crit.length + ' zaroori' + (warn.length ? ', ' : '') : '') + (warn.length ? warn.length + ' dhyan dene wale' : ''), b: top.slice(0, 4).map(function (a) { return '• ' + a.title; }).join('\n') + (top.length > 4 ? '\n+ ' + (top.length - 4) + ' aur' : ''), u: '#alerts', g: 'day' }]);
+    var mine = pushMine_(misDay_(now));
+    Object.keys(mine).forEach(function (id) {
+      var l = mine[id].sort(function (a, b) { return b.late - a.late; }), late = l.filter(function (x) { return x.late > 0; }).length, regs = {}; l.forEach(function (x) { regs[x.reg] = 1; });
+      pushTo_([id], [{ t: 'Aapka kaam: ' + l.length + (late ? ' (' + late + ' late)' : ''), b: l.slice(0, 4).map(function (x) { return '• ' + x.t.slice(0, 70) + (x.late ? ' (' + x.late + ' din late)' : ''); }).join('\n') + (l.length > 4 ? '\n+ ' + (l.length - 4) + ' aur' : ''), u: Object.keys(regs).length === 1 ? '#reg:' + l[0].reg : './', g: 'mine' }]);
+    });
+    return;
+  }
+  pushTo_(admins, fresh.length > 3 ? [{ t: fresh.length + ' naye zaroori alert', b: fresh.slice(0, 4).map(function (a) { return '• ' + a.title; }).join('\n'), u: '#alerts', g: 'new' }] : fresh.map(function (a) { return { t: a.title, b: a.detail, u: a.reg ? '#reg:' + a.reg : '#alerts', g: a.id }; }));
+}
+// A task was given to someone in EA Desk or a checklist: tell that person at once.
+function pushTask_(me, who, email, tasks, reg) {
+  try {
+    var u = pushUser_(who, email); if (!u || u.id === me.id || !tasks.length) return;
+    pushTo_([u.id], [{ t: 'Naya kaam mila' + (tasks.length > 1 ? ' (' + tasks.length + ')' : ''), b: tasks.slice(0, 4).join('\n').slice(0, 400) + '\n' + me.name + ' ne diya', u: '#reg:' + reg, g: 'task' + Date.now() }]);
+  } catch (e) { console.warn('push task: ' + e); }
 }
