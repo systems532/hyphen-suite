@@ -2,7 +2,7 @@
  * The app shell and its fonts/icons open straight from the device (no waiting for the network);
  * a fresh copy is fetched in the background and used from the next open.
  * Data never comes from here — it always comes from the API. */
-const CACHE = 'hyphen-suite-v3';
+const CACHE = 'hyphen-suite-v4';
 const SHELL = ['./', './index.html', './logo.jpg', './manifest.json', './icon-192.png', './badge-96.png'];
 const CDN = /^https:\/\/(fonts\.googleapis\.com|fonts\.gstatic\.com|cdnjs\.cloudflare\.com)\//;
 

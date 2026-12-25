@@ -1,6 +1,6 @@
 {
   "name": "Hyphen Suite",
-  "short_name": "Hyphen",
+  "short_name": "Hyphen Suite",
   "description": "Hyphen Cables internal apps",
   "start_url": "./",
   "scope": "./",
