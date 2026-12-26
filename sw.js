@@ -53,6 +53,7 @@ async function pushShow() {
     if ((await self.registration.getNotifications()).length) return; // two wake-ups close together: the first one already showed everything
     list = [{ t: 'Hyphen Suite', b: 'Naya alert hai. Dekhne ke liye dabayein.', u: './', g: 'hs' }];
   }
+  (await self.clients.matchAll({ type: 'window' })).forEach(c => c.postMessage({ type: 'hs-new' })); // an open Suite refreshes its bell list
   await Promise.all(list.map(m => self.registration.showNotification(m.t, { body: m.b, tag: m.g, renotify: true, icon: 'icon-192.png', badge: 'badge-96.png', data: { u: m.u } })));
 }
 self.addEventListener('push', e => e.waitUntil(pushShow()));
