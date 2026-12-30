@@ -3,7 +3,7 @@
  * a fresh copy is fetched in the background and used from the next open.
  * Data never comes from here — it always comes from the API. */
 const CACHE = 'hyphen-suite-v4';
-const SHELL = ['./', './index.html', './logo.jpg', './manifest.json', './icon-192.png', './badge-96.png'];
+const SHELL = ['./', './logo.jpg', './manifest.json', './icon-192.png', './badge-96.png'];
 const CDN = /^https:\/\/(fonts\.googleapis\.com|fonts\.gstatic\.com|cdnjs\.cloudflare\.com)\//;
 
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' }))))); self.skipWaiting(); });
@@ -11,10 +11,10 @@ self.addEventListener('activate', e => { e.waitUntil(caches.keys().then(k => Pro
 
 async function shell(e) {
   const req = e.request;
-  const c = await caches.open(CACHE), key = new URL(req.url).pathname.endsWith('/') ? './index.html' : req;
+  const c = await caches.open(CACHE), key = new URL(req.url).pathname.match(/\/(index\.html)?$/) ? './' : req;
   const hit = await c.match(key, { ignoreSearch: true });
   const mine = hit && hit.clone(); // taken now: once the page has used it, it cannot be read again
-  const net = fetch(key === './index.html' ? key : req.url, { cache: 'no-cache' }).then(async r => {
+  const net = fetch(key === './' ? key : req.url, { cache: 'no-cache' }).then(async r => {
     if (r.ok) {
       const old = mine ? await mine.text() : '', body = await r.clone().text();
       await c.put(key, r.clone());
@@ -24,7 +24,7 @@ async function shell(e) {
   }).catch(() => null);
   // Keep the worker alive until the new copy is stored, otherwise the browser may stop it half way.
   if (hit) try { e.waitUntil(net); } catch (x) {}
-  return hit || (await net) || caches.match('./index.html');
+  return hit || (await net) || caches.match('./');
 }
 
 self.addEventListener('fetch', e => {
